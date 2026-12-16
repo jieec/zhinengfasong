@@ -1,0 +1,13 @@
+{
+  "name": "zhishu-ai-lawyer",
+  "version": "1.0.0",
+  "description": "智数 AI 律师工作台（对标无忧吾律网页端）",
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "dev": "node --watch server/server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
