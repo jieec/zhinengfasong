@@ -360,10 +360,6 @@ module.exports = function createV1(ctx) {
         if (!conv) return fail(res, 404, '会话不存在');
         const files = [];
         for (const id of fileIds) { const f = db.prepare('SELECT * FROM files WHERE id = ? AND user_id = ?').get(id, user.id); if (f) files.push(f); }
-        for (const id of kbIds) {
-          const k = db.prepare('SELECT k.*, f.name AS fname, f.text AS ftext FROM kb_items k LEFT JOIN files f ON f.id = k.file_id WHERE k.id = ? AND k.user_id = ?').get(id, user.id);
-          if (k && k.file_id) { const f = db.prepare('SELECT * FROM files WHERE id = ?').get(k.file_id); if (f) files.push(f); }
-        }
         if (conv.title === '新对话') {
           const t = (content || (files[0] && files[0].name) || '新对话').replace(/\s+/g, ' ').trim().slice(0, 24) || '新对话';
           db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(t, conv.id);

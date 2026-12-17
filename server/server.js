@@ -63,18 +63,6 @@ const LLM = require('./llm').createGateway();
 
 const SYSTEM_PROMPT = '你是“智数 AI 律师”，一名严谨、务实的中国法律 AI 助手。请用中文回答，结构清晰、可执行，引用中国现行法律法规时确保准确；无法确定的内容要明确提示不确定性，不得编造法条或案例；涉及重大权益时提示咨询执业律师。回答使用 Markdown。';
 
-async function llmConsult(question, contextText, opts = {}) {
-  if (!LLM.enabled()) return null;
-  const fallback = legal.consultAnswer(question);
-  const deep = opts.deepThink === true;
-  const out = await LLM.completeFull([
-    { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('consult') },
-    { role: 'user', content: `用户问题：${question}\n${contextText ? '参考材料：' + rules.mask(contextText).slice(0, 6000) : ''}\n\n以下是系统检索到的法律要点，请在此基础上生成更完整、准确的回答（保留结论、法律依据、操作步骤、风险提示结构，并给出免责声明）：\n${fallback}` },
-  ], { tier: 'main', deepThink: opts.deepThink, maxTokens: deep ? 6144 : 4096 });
-  if (!out) return null;
-  return { text: out.content, reasoning: out.reasoning || '', model: out.model, deep };
-}
-
 /* ---------------- conversation helpers ---------------- */
 function addMessage(convId, role, content, meta = {}) {
   if (role === 'assistant') {
@@ -235,7 +223,9 @@ function buildCollectionResponse(user, conv, content, files, options) {
   ];
   const manualReview = rules.needsReview(facts.unpaid);
   if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
-  return { intent: 'collection', text, cards, taskId, manualReview };
+  const { total, paid, unpaid, interest, penalty, totalDue, overdueDays } = facts;
+  return { intent: 'collection', text, cards, taskId, manualReview,
+    metrics: { total, paid, unpaid, interest, penalty, totalDue, overdueDays } };
 }
 
 function buildContractResponse(user, conv, content, files, options) {
@@ -281,7 +271,7 @@ function buildContractResponse(user, conv, content, files, options) {
         { name: 'stance', label: '审查立场', type: 'select', value: stance, options: ['甲方', '乙方', '中立'], required: true },
       ], '提问', 'contract_qa', { convId: conv.id, taskId }),
   ];
-  return { intent: 'contract', text: summary, cards, taskId };
+  return { intent: 'contract', text: summary, cards, taskId, metrics: { score: res.score, riskCount: res.risks.length } };
 }
 
 function buildLawyerLetterForm(user, conv, content) {
@@ -366,24 +356,14 @@ function buildLaborForm(user, conv, content) {
 }
 
 async function buildConsultResponse(user, conv, content, files, options, intentLabel = 'consult') {
-  const fileText = files.map((f) => (f.text || '').slice(0, 5000)).join('\n');
-  let text = null;
-  let usedLlm = false;
-  let thinking = '';
-  let deepUsed = false;
-  if (LLM.enabled()) {
-    const out = await llmConsult(content, fileText, { deepThink: options?.deepThink });
-    if (out && out.text) { text = out.text; usedLlm = true; thinking = out.reasoning || ''; deepUsed = !!out.deep; }
-  }
-  const baseText = legal.consultAnswer(content, files);
-  if (!text) text = baseText;
+  const text = legal.consultAnswer(content, files);
   const cards = [
     actionsCard('需要更稳妥的结论？', [
       { label: '发起人工专家审核', action: 'expert_review', question: content.slice(0, 300) },
       { label: '预约律师电话咨询', action: 'goto_consult' },
     ]),
   ];
-  return { intent: intentLabel, text, baseText, cards, usedLlm, thinking, deepUsed };
+  return { intent: intentLabel, text, cards };
 }
 
 /* ---------------- action handlers ---------------- */
@@ -900,17 +880,17 @@ async function handleAction(kind, user, body, { review, manualReview, context })
     const clause = String(body.clause || '').trim();
     const question = String(body.question || '').trim();
     if (!clause) return { error: '请粘贴要提问的合同条款原文' };
-    const stance = body.stance || '甲方';
+    const stance = String(body.stance || '甲方').slice(0, 20);
     const answer = legal.contractClauseQA(clause, question, stance);
     let text = answer;
     if (LLM.enabled()) {
       const t0 = Date.now();
       const llm = await LLM.complete([
         { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('contract') },
-        { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${rules.mask(clause).slice(0, 1500)}\n\n问题：${question || '该条款有什么风险，应如何修改？'}` },
+        { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${rules.mask(clause).slice(0, 1500)}\n\n问题：${rules.mask(question).slice(0, 600) || '该条款有什么风险，应如何修改？'}` },
       ], { tier: 'main', deepThink: body.options?.deepThink ?? body.deepThink, maxTokens: 3072 });
       if (llm) text = review(llm, answer, clause);
-      logLlmCall(user.id, 'contract_qa', 'main', Date.now() - t0, !!llm, !llm);
+      logLlmCall(user.id, 'contract_qa', (body.options?.deepThink ?? body.deepThink) === true ? 'reasoning' : 'main', Date.now() - t0, !!llm, !llm);
     }
     const doc = draftDoc({ taskId: body.taskId || null, convId: conv ? conv.id : null, docType: '条款问答', title: '合同条款问答记录', content: `**选中条款**：${clause}\n\n**问题**：${question || '该条款有什么风险，应如何修改？'}\n\n---\n\n${text}` });
     const cards = [
@@ -1156,10 +1136,6 @@ const server = http.createServer(async (req, res) => {
         const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?').get(msgM[1], user.id);
         if (!conv) return json(res, 404, { error: '会话不存在' });
         const files = fileIds.map((id) => db.prepare('SELECT * FROM files WHERE id = ? AND user_id = ?').get(id, user.id)).filter(Boolean);
-        for (const kid of kbIds) {
-          const k = db.prepare('SELECT * FROM kb_items WHERE id = ? AND user_id = ?').get(kid, user.id);
-          if (k && k.file_id) { const f = db.prepare('SELECT * FROM files WHERE id = ? AND user_id = ?').get(k.file_id, user.id); if (f) files.push(f); }
-        }
         if (conv.title === '新对话') {
           const t = (content || (files[0] && files[0].name) || '新对话').replace(/\s+/g, ' ').slice(0, 24);
           db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(t, conv.id);
@@ -1174,7 +1150,7 @@ const server = http.createServer(async (req, res) => {
 
         let resp;
         try {
-          resp = await agents.runMessage({ user, conv, content, files, options: b.options || {} });
+          resp = await agents.runMessage({ user, conv, content, files, options: b.options || {}, kbIds });
         } catch (err) {
           resp = { intent: 'consult', text: '抱歉，处理过程中出现异常：' + (err && err.message ? err.message : '未知错误') + '。请稍后重试。', cards: [] };
         }

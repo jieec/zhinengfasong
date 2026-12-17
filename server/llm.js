@@ -50,7 +50,7 @@ function createGateway(env = process.env) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeout || (tier === 'reasoning' ? 90000 : 45000)),
+        signal: AbortSignal.timeout(small ? Math.min(timeout || 8000, 8000) : timeout || (tier === 'reasoning' ? 90000 : 45000)),
       });
       if (!response.ok) {
         await response.body?.cancel();

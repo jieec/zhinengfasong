@@ -151,6 +151,10 @@ function confirmationIssue(kind, confirmed) {
   return '';
 }
 
+function acceptsRoute(confidence) {
+  return Number.isFinite(confidence) && confidence >= 0.6 && confidence <= 1;
+}
+
 function needsReview(amount) {
   return Number(String(amount ?? 0).replace(/[,，]/g, '')) >= 500000;
 }
@@ -264,15 +268,25 @@ function facts(text) {
   return { values, fields };
 }
 
-function factsMatch(draft, baseText, source = '') {
+// 复核只接收可比对的值和字段映射，不转交原始问题、附件或整段规则文案。
+function reviewFacts(baseText, source = '') {
   const base = facts(baseText);
+  return {
+    required: [...base.values],
+    fields: Object.fromEntries([...base.fields].map(([key, values]) => [key, [...values]])),
+    allowed: [...facts(source).values],
+  };
+}
+
+function factsMatch(draft, baseText, source = '') {
+  const base = typeof baseText === 'string' ? reviewFacts(baseText, source) : baseText;
   const actual = facts(draft);
-  const allowed = new Set([...base.values, ...facts(source).values]);
-  for (const value of base.values) if (!actual.values.has(value)) return false;
+  const allowed = new Set([...base.required, ...base.allowed]);
+  for (const value of base.required) if (!actual.values.has(value)) return false;
   for (const value of actual.values) if (!allowed.has(value)) return false;
-  for (const [field, expected] of base.fields) {
+  for (const [field, expected] of Object.entries(base.fields)) {
     const values = actual.fields.get(field);
-    if (!values || values.size !== expected.size || [...values].some(v => !expected.has(v))) return false;
+    if (!values || values.size !== expected.length || expected.some(v => !values.has(v))) return false;
   }
   return true;
 }
@@ -285,6 +299,6 @@ function reviewText(draft, baseText, source) {
 }
 
 module.exports = {
-  RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, needsReview, negotiationIssues,
-  mask, maskPayload, disclosureIssues, safeText, factsMatch, reviewText,
+  RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues,
+  mask, maskPayload, disclosureIssues, safeText, reviewFacts, factsMatch, reviewText,
 };
