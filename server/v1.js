@@ -229,7 +229,7 @@ module.exports = function createV1(ctx) {
         return ok(res, { token, user: userOut(user) });
       }
       if (pathname === '/api/v1/plans' && method === 'GET') {
-        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ id: p.id, code: p.code, name: p.name, price: p.price, period: p.period, audience: p.audience, features: parseJson(p.features, []), badge: p.badge }));
+        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ id: p.id, code: p.code, name: p.name, price: p.price, period: p.period, audience: p.audience, features: parseJson(p.features, []).filter(item => !/责任险|保险/.test(item)), badge: p.badge }));
         return ok(res, { plans: rows });
       }
       if (pathname === '/api/v1/lawyers' && method === 'GET') {
@@ -461,7 +461,8 @@ module.exports = function createV1(ctx) {
         if (ext === '.docx') text = extractDocxText(buf);
         else if (['.txt', '.md', '.markdown', '.json', '.csv', '.html', '.htm'].includes(ext)) text = buf.toString('utf8').slice(0, 200000);
         db.prepare('INSERT INTO files (id, user_id, name, mime, size, text, path, created_at) VALUES (?,?,?,?,?,?,?,?)').run(id, user.id, name, mime, buf.length, text, fp, now());
-        return ok(res, { file: { id, name, size: buf.length, mime, hasText: text.length > 0, textPreview: text.slice(0, 200) } });
+        return ok(res, { file: { id, name, size: buf.length, mime, hasText: text.length > 0, textPreview: text.slice(0, 200),
+          ...(b.intake === true ? require('./intake').material({ id, name, text }) : {}) } });
       }
       const fileM = pathname.match(/^\/api\/v1\/files\/([\w]+)$/);
       if (fileM && method === 'GET') {

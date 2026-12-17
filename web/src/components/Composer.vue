@@ -3,10 +3,10 @@ import { ref, nextTick, watch } from 'vue';
 import { useChatStore } from '../stores/chat';
 import { useUserStore } from '../stores/user';
 import { useUiStore } from '../stores/ui';
-import { api } from '../api/http';
+import { uploadAttachment } from '../api/http';
 import Icon from './Icon.vue';
 
-const props = defineProps({ placeholder: { type: String, default: '输入法律问题，AI责任险全程守护' }, compact: { type: Boolean, default: false } });
+const props = defineProps({ placeholder: { type: String, default: '输入法律问题，或上传相关材料' }, compact: { type: Boolean, default: false } });
 const chat = useChatStore();
 const user = useUserStore();
 const ui = useUiStore();
@@ -41,15 +41,9 @@ async function onFiles(e) {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
   for (const f of files) {
-    if (f.size > 20 * 1024 * 1024) { ui.toast(`${f.name} 超过 20MB 限制`, 'err'); continue; }
     uploading.value = true;
     try {
-      const b64 = await new Promise((resolve, reject) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
-        fr.onerror = reject; fr.readAsDataURL(f);
-      });
-      const { file } = await api.post('/files', { name: f.name, mime: f.type || '', dataBase64: b64 });
+      const file = await uploadAttachment(f);
       chat.pendingFiles.push(file);
       ui.toast(`${f.name} 上传成功`, 'ok');
     } catch (err) { ui.toast(err.message || '上传失败', 'err'); } finally { uploading.value = false; }

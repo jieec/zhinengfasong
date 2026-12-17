@@ -97,7 +97,29 @@ async function run() {
     const { assistant_message: m } = await post('conversations/' + convId + '/messages', { content: text, options: { deepThink: false } });
     checkCards(m, m.meta.intent);
     assert.deepEqual(types(m), ['form']);
-    assert.match(m.content, /请先确认以下信息/);
+    const card = m.meta.cards[0];
+    const collecting = card.action === 'collection_confirm';
+    assert.match(m.content, collecting ? /^一直等不到回款/ : /^开口谈还款/);
+    assert(m.content.includes('合同总额 120,000.00 元，已付 20,000.00 元，尚欠 100,000.00 元，付款日期 待确认'));
+    assert.match(m.content, /下面几个问题能帮您制定.*方案.*暂不提供/);
+    assert.match(m.content, /联系电话/);
+    assert.match(card.intake.label, /上传材料（选填）/);
+    const radio = card.fields.filter(f => f.type === 'radio');
+    const expected = collecting ? [
+      ['欠款成因', '货物买卖', '工程服务', '借款', '劳动报酬', '其他'],
+      ['欠款方类型', '个人', '企业·公司'],
+      ['付款约定', '有明确约定', '约定不明确', '没有书面约定'],
+      ['催收历史', '未催过', '催过对方承诺还款但未履行', '催过对方拒绝或不回应', '催过对方表示资金困难'],
+    ] : [
+      ['谈判目标', '全额回收', '分期回收', '先收部分'],
+      ['对方当前态度', '愿意沟通', '拖延', '拒绝沟通', '未接触'],
+      ['我方底线类型', '可分期', '不可分期', '可减免部分违约金'],
+    ];
+    assert.deepEqual(radio.map(f => [f.label, ...f.options]), expected.map(row => [...row, '暂不提供']));
+    assert(radio.every(f => f.business && !f.required));
+    if (collecting) assert.deepEqual(field(m, 'debtCauseOther').showWhen, { name: 'debtCause', value: '其他' });
+    else for (const k of ['goal','bottomLine','concession','attitude']) assert.equal(field(m, k).value, '');
+    if (live) console.log('INTAKE', card.action, '共情 → 复述 → 说明 →', card.intake.label, '→', radio.map(f => f.label).join(' → '), '→ 核对事实');
     assert.doesNotMatch(m.content, /利息|违约金|减免|核算摘要|阶梯式催款/);
     assert.match(m.content, /付款日期/);
     assert.equal(field(m, 'total').value, 120000);
@@ -140,6 +162,12 @@ async function run() {
     const intake = require('./intake');
     assert.equal(intake.extract('仅知道尚欠 10 万元').paid, '');
     assert.equal(intake.extract('合同总额12万元，已付0元').paid, 0);
+    const merged = intake.collect('合同总额12万元', [{ id: 'm', name: '凭证.txt', text: '已付2万元' }]);
+    checkMoney(merged);
+    for (const [paid, label] of [['', '待确认'], [0, '0.00 元']]) {
+      const card = { action: 'collection_confirm', fields: [{ name: 'paid', value: paid }] };
+      assert(intake.questions(card).includes('已付 ' + label));
+    }
     console.log('PASS 完整输入免追问，未知已付金额与零元分开处理');
   }
   const initial = await message('请帮我催款，合同总额120000元，已付20000元，尚欠100000元，付款日期尚待确认');
@@ -158,7 +186,11 @@ async function run() {
     assert.equal(getTask(c).status, 'facts_ready');
     await action('collection_dispatch', c, confirmed, /阶段/);
   }
-  const selection = await action('collection_confirm', c, facts);
+  if (!live) checkRetry(await action('collection_confirm', c, { ...facts, debtorType: '企业·公司', debtor: '蓝川' }), 'collection_confirm', ['debtor']);
+  const selection = await action('collection_confirm', c, { ...facts, debtCause: '货物买卖', debtorType: '企业·公司',
+    paymentAgreement: '有明确约定', collectionHistory: '催过对方表示资金困难' });
+  assert.match(selection.content, /请补充具体付款日期.*协商.*电话谈判/);
+  assert.equal(data(c).dueDate, '');
   assert.deepEqual(types(selection), ['actions']);
   assert.deepEqual(buttons(selection).map(b => b.action), ['collection_remind', 'negotiation_from_task']);
   assert.equal(data(c).letterDocId, undefined);
@@ -168,6 +200,8 @@ async function run() {
   assert.match(prepared.meta.cards[1].text, /核算摘要[\s\S]*100,000/);
   console.log('PASS 澄清先于核算、表单复用、当前方案先于报告与文档');
   const dispatch = { ...confirmed, docId: data(c).reminderDocId, to: facts.email };
+  assert.match(content(dispatch.docId), /欠款成因：货物买卖[\s\S]*我们愿意一起商量/);
+  console.log('PASS 开场与逐字金额、选项顺序、企业抬头、明确约定补日期、资金困难协商提醒');
   assert(content(dispatch.docId).includes(data(c).schedule.reminder));
   if (!live) {
     assert.match((await action('collection_dispatch', c, { ...dispatch, confirmed: false })).content, /R-002/);
@@ -254,7 +288,15 @@ async function run() {
     const badDate = await action('negotiation_strategy', '', { ...strategy, dueDate: '2026-02-30' });
     checkRetry(badDate, 'negotiation_strategy', ['dueDate']);
   }
-  const outline = await action('negotiation_strategy', '', strategy);
+  const suggestions = { negotiationGoal: '先收部分', negotiationAttitude: '拖延', bottomLineType: '可分期' };
+  if (!live) checkRetry(await action('negotiation_strategy', '', { ...strategy, ...suggestions, goal: '', concession: '', bottomLine: '' }),
+    'negotiation_strategy', ['goal', 'concession', 'bottomLine']);
+  const outline = await action('negotiation_strategy', '', { ...strategy, ...suggestions });
+  assert.match(outline.meta.cards[1].text, /先收部分、拖延、可分期.*核实首笔付款/);
+  assert.equal(data(outline.meta.taskId).goal, strategy.goal);
+  assert.equal(data(outline.meta.taskId).attitude, strategy.attitude);
+  assert.equal(data(outline.meta.taskId).terms, undefined);
+  console.log('PASS 谈判偏好仅作建议，不覆盖已确认参数或形成协议条件');
   assert.deepEqual(types(outline), ['actions', 'note', 'deliverable']);
   assert.match(outline.meta.cards[1].text, /谈判大纲/);
   const n = outline.meta.taskId;
@@ -366,6 +408,50 @@ async function run() {
   await action('collection_dispatch', limited, { ...buttons(noQuota)[0], ...confirmed });
   assert.equal(getTask(limited).status, 'reminder_sent');
   console.log('PASS 额度不足保留邮件成功记录，额度恢复后只重拨电话');
+  convId = (await post('conversations')).conversation.id;
+  const personal = (await message('请催款，合同总额12万元，已付2万元，尚欠10万元')).taskId;
+  const proposed = { ...facts, debtorType: '个人', debtor: '林明', debtCause: '其他', debtCauseOther: '技术咨询费',
+    paymentAgreement: '没有书面约定', collectionHistory: '催过对方拒绝或不回应', dueDate: '2025-02-01' };
+  for (const debtor of ['对方负责人', facts.debtor]) {
+    const rejected = await action('collection_confirm', personal, { ...proposed, debtor });
+    checkRetry(rejected, 'collection_confirm', ['debtor']);
+    assert.match(rejected.content, /R-010/);
+  }
+  checkRetry(await action('collection_confirm', personal, { ...proposed, debtCauseOther: '' }), 'collection_confirm', ['debtCauseOther']);
+  const refused = await action('collection_confirm', personal, proposed);
+  assert.match(refused.content, /正式催款函、律师函/);
+  assert.deepEqual(buttons(refused).map(b => b.action), ['collection_remind','negotiation_from_task']);
+  const linkedForm = await action('negotiation_from_task', personal);
+  const plan = await action('collection_remind', personal);
+  assert.match(plan.meta.cards[1].text, /欠款成因：技术咨询费.*利息起算需另行确认/);
+  const p = data(personal);
+  assert.equal(p.interestDetail.days, 0);
+  for (const doc of [content(p.reminderDocId), legal.genCollectionLetter(p), legal.genLawyerLetter(p)]) {
+    assert.match(doc, /欠款成因：技术咨询费/);
+    assert.doesNotMatch(doc, /贵司|购销合同|利息.{0,15}元|违约金.{0,15}元/);
+  }
+  assert.match(linkedForm.content, /已确认的事实.*2025-02-01/);
+  const linked = await action('negotiation_strategy', personal, { ...strategy, debtor: p.debtor, dueDate: p.dueDate });
+  assert.doesNotMatch(content(data(linked.meta.taskId).outlineDocId), /贵司|利息：[\d,]/);
+  console.log('PASS 个人 R-010、其他成因、拒绝后提示升级不跳步、无书面约定不计息并传至关联谈判');
+
+  const skipped = (await message('请催款，合同总额12万元，已付2万元，尚欠10万元')).taskId;
+  const skip = { debtCause: '暂不提供', debtorType: '暂不提供', paymentAgreement: '暂不提供', collectionHistory: '暂不提供' };
+  checkRetry(await action('collection_confirm', skipped, { ...facts, ...skip, phone: '' }), 'collection_confirm', ['phone']);
+  const fileId = 'file_intake';
+  db.prepare('INSERT INTO files (id,user_id,name,mime,size,text,path,created_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run(fileId, getTask(skipped).user_id, '付款凭证.txt', 'text/plain', 50, '已付3万元，付款日期2025年2月1日', '', Date.now());
+  const attached = { ...facts, ...skip, fileIds: [fileId], dueDate: '2025-02-01' };
+  const mismatch = await action('collection_confirm', skipped, attached);
+  checkRetry(mismatch, 'collection_confirm', ['paid']);
+  assert.equal(field(mismatch, 'paid').value, 20000);
+  assert.equal(mismatch.meta.cards[0].intake.materials[0].facts.paid, 30000);
+  assert.equal(getTask(skipped).status, 'facts_ready');
+  await action('collection_confirm', skipped, { ...attached, materialChecks: { [fileId]: { paid: '20000' } } });
+  assert.equal(getTask(skipped).status, 'facts_confirmed');
+  for (const k of Object.keys(skip)) assert.equal(data(skipped)[k], '待补充');
+  assert.deepEqual(data(skipped).files, ['付款凭证.txt']);
+  console.log('PASS 全跳过仍校验联系方式、材料冲突保留输入并逐项确认、跳过项记待补充');
   convId = (await post('conversations')).conversation.id;
   const high = await action('negotiation_strategy', '', { ...strategy, total: 520000, amount: 500000, unpaid: 500000 });
   const h = high.meta.taskId;

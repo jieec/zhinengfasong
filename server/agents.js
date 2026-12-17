@@ -357,7 +357,7 @@ module.exports = function createAgents(deps) {
     });
 
     // 本地规则工具需要完整的本次材料，合同正文、账号和对话对象不进入生成提示词。
-    const attachments = files.map(({ name, text }) => ({ name, text }));
+    const attachments = files.map(({ id, name, text }) => ({ id, name, text }));
     const stance = String(options.stance || '甲方').slice(0, 20);
     const focus = (Array.isArray(options.focus) ? options.focus : ['付款风险', '违约责任', '争议解决'])
       .filter(x => typeof x === 'string').slice(0, 8).map(x => x.slice(0, 32));
@@ -388,7 +388,7 @@ module.exports = function createAgents(deps) {
       } else if (intent === 'filing') {
         resp = buildFilingForm(identity, task, local.message);
       } else if (intent === 'negotiation') {
-        resp = buildNegotiationForm(identity, task, [local.message, ...local.attachments.map(a => a.text)].join('\n'));
+        resp = buildNegotiationForm(identity, task, local.message, {}, local.attachments);
       } else if (intent === 'labor') {
         resp = buildLaborForm(identity, task, local.message);
       } else {

@@ -149,7 +149,7 @@ function callTranscriptDoc(call, facts = {}) {
 /* ---------------- intent responders ---------------- */
 const intake = require('./intake');
 function buildCollectionResponse(user, conv, content, files, options = {}) {
-  const facts = intake.extract([content, ...files.map(f => f.text || '')].join('\n'));
+  const facts = intake.collect(content, files);
   const origin = value => facts.demo ? 'demo' : value ? 'extracted' : 'pending';
   const taskId = createTask(user.id, conv.id, 'collection', '智能催款 · ' + (facts.debtor || '待确认'), {
     ...facts, deepThink: options.deepThink, confirmedFacts: false, files: files.map(f => f.name),
@@ -176,8 +176,8 @@ function collectionForm(conv, taskId, facts) {
     { name: 'contractNo', label: '合同编号（如有）', type: 'text' },
   ];
   for (const field of fields) field.value = facts[field.name] ?? '';
-  return formCard('', '确认欠款信息', '已填信息可直接核对，付款日期不明可留空。', fields,
-    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id });
+  return intake.decorate(formCard('', '了解这笔欠款', '可跳过业务问题，下一步核对欠款信息。', fields,
+    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id }), facts);
 }
 
 function buildContractResponse(user, conv, content, files, options) {
@@ -263,10 +263,10 @@ function buildFilingForm(user, conv, content, preset = {}) {
   return { intent: 'filing', manualReview: rules.needsReview(preset.amount || a.unpaid || a.total), text: '已进入 AI 全流程线上立案。请核对案件信息，我将生成民事起诉状、证据目录，完成材料预审校验，并模拟人民法院在线服务提交过程。', cards };
 }
 
-function buildNegotiationForm(user, conv, content, preset = {}) {
-  preset = { ...intake.extract(content), ...preset };
+function buildNegotiationForm(user, conv, content, preset = {}, files = []) {
+  preset = { ...intake.collect(content, files), ...preset };
   const amount = preset.amount;
-  const desc = '请核对预填内容及协商条件。付款日期不明可留空。';
+  const desc = '以下选择仅供制定方案参考，具体参数请在下一步核对并确认。';
   const cards = [
     formCard('form_negotiation', '电话谈判 · 沟通前信息收集', desc,
       [
@@ -280,17 +280,18 @@ function buildNegotiationForm(user, conv, content, preset = {}) {
         { name: 'counterpartyName', label: '对方联系人姓名', type: 'text', value: preset.counterpartyName || '', placeholder: '如：李强（不能填写“对方负责人”）', required: true },
         { name: 'counterpartyTitle', label: '对方职务', type: 'text', value: preset.counterpartyTitle || '', required: false },
         { name: 'phone', label: '对方联系电话', type: 'text', value: preset.phone || '', placeholder: '11 位手机号或带区号座机', required: true },
-        { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '货款催收', options: ['货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
+        { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '欠款协商', options: ['欠款协商', '货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
         { name: 'amount', label: '尚欠本金（元）', type: 'number', value: amount, required: true },
-        { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '尚未沟通', options: ['尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
-        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '取得明确还款承诺并书面确认', required: true },
-        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '须书面确认首期及余款安排', required: true },
-        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '可协商分期，具体条件另行书面确认', required: true },
+        { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '', options: ['', '尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
+        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '', required: true },
+        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '', required: true },
+        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '', required: true },
       ], '确认事实并生成《谈判大纲》', 'negotiation_strategy', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
+  intake.decorate(cards[0], preset);
   return {
     intent: 'negotiation', manualReview: rules.needsReview(amount),
-    text: intake.questions(cards[0], preset.demo),
+    text: intake.questions(cards[0], preset.demo, preset.confirmedFacts),
     cards,
   };
 }
@@ -475,7 +476,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { token, user: publicUser(user) });
       }
       if (pathname === '/api/plans' && method === 'GET') {
-        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ ...p, features: parseJson(p.features, []) }));
+        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ ...p, features: parseJson(p.features, []).filter(item => !/责任险|保险/.test(item)) }));
         return json(res, 200, { plans: rows });
       }
       if (pathname === '/api/lawyers' && method === 'GET') {

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { useChatStore } from '../stores/chat';
 import { useUiStore } from '../stores/ui';
 import { renderMd } from '../utils/md';
+import { uploadAttachment } from '../api/http';
 import Icon from './Icon.vue';
 
 const props = defineProps({ message: { type: Object, required: true } });
@@ -28,7 +29,8 @@ watch(() => props.message.meta && props.message.meta.cards, (cards) => {
     if (c.type === 'form' && !forms[c.id]) {
       const values = {};
       (c.fields || []).forEach((f) => { values[f.name] = f.type === 'multiselect' ? [...(f.value || [])] : (f.value ?? ''); });
-      forms[c.id] = { values, submitting: false };
+      forms[c.id] = { values, submitting: false, uploading: false, checks: {},
+        review: !!c.intake?.review, materials: [...(c.intake?.materials || [])] };
     }
   });
 }, { immediate: true, deep: true });
@@ -42,15 +44,77 @@ function toggleMs(card, field, opt) {
   const i = arr.indexOf(opt);
   if (i >= 0) arr.splice(i, 1); else arr.push(opt);
 }
+function visibleFields(card) {
+  const state = forms[card.id];
+  return card.fields.filter(f => (!card.intake || !!f.business !== state.review) &&
+    (!f.showWhen || state.values[f.showWhen.name] === f.showWhen.value));
+}
+async function attach(card, e) {
+  const state = forms[card.id];
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  state.uploading = true;
+  try {
+    for (const file of files) {
+      const { id, name, facts } = await uploadAttachment(file, true);
+      state.materials.push({ id, name, facts });
+      for (const field of card.fields) {
+        const key = field.name;
+        if (facts[key] != null && state.values[key] === '') state.values[key] = facts[key];
+      }
+    }
+  } catch (err) { ui.toast(err.message || '上传失败', 'err'); }
+  finally { state.uploading = false; }
+}
+function differences(card, field) {
+  const state = forms[card.id];
+  return state.materials.filter(m => m.facts[field.name] != null &&
+    String(state.values[field.name]) !== String(m.facts[field.name]));
+}
+function acknowledge(card, id, key, event) {
+  const state = forms[card.id];
+  state.checks[id] ||= {};
+  state.checks[id][key] = event.target.checked ? String(state.values[key]) : undefined;
+}
+function reviewFacts(card, skip = false) {
+  const state = forms[card.id];
+  if (skip) for (const f of card.fields.filter(f => f.business)) state.values[f.name] = f.type === 'radio' ? '暂不提供' : '';
+  if (state.values.debtCause === '其他' && !state.values.debtCauseOther.trim()) {
+    return ui.toast('请补充其他成因，或选择暂不提供', 'err');
+  }
+  state.review = true;
+}
+function hints(card) {
+  const v = forms[card.id].values;
+  const tips = [];
+  if (v.debtorType === '个人') tips.push('请填写欠款人真实姓名。');
+  if (v.debtorType === '企业·公司') tips.push('请使用企业登记全称。');
+  if (v.paymentAgreement === '有明确约定' && !v.dueDate) tips.push('请补充具体付款日期，暂时无法核实可留空。');
+  if (v.paymentAgreement === '没有书面约定') tips.push('利息起算需另行确认。');
+  const suggestions = card.fields.filter(f => f.type === 'radio' && v[f.name] && v[f.name] !== '暂不提供')
+    .map(f => f.label + ' · ' + v[f.name]);
+  if (card.action === 'negotiation_strategy' && suggestions.length) {
+    tips.push('方案参考（请另行确认下方参数） ' + suggestions.join('，'));
+  }
+  return tips.join('');
+}
 async function submitForm(card) {
   const st = forms[card.id];
-  if (st.submitting) return;
+  if (st.submitting || st.uploading) return;
   for (const f of card.fields || []) {
+    if (differences(card, f).some(m => st.checks[m.id]?.[f.name] !== String(st.values[f.name]))) {
+      ui.toast('请核对材料差异 · ' + f.label, 'err');
+      return;
+    }
     if (f.required && (st.values[f.name] === '' || st.values[f.name] == null)) { ui.toast(`请填写「${f.label}」`, 'err'); return; }
   }
   st.submitting = true;
   try {
     const payload = { ...st.values, taskId: card.taskId || '', convId: card.convId || (chat.current && chat.current.id) || '' };
+    if (card.intake) {
+      payload.fileIds = st.materials.map(m => m.id);
+      payload.materialChecks = st.checks;
+    }
     if (card.action === 'negotiation_strategy' || card.action === 'filing_create' || card.action === 'lawyer_letter_create') payload.formId = card.id;
     if (card.callId) payload.callId = card.callId;
     if (card.action === 'negotiation_terms' && /^确认/.test(card.submitLabel)) payload.confirmed = true;
@@ -145,10 +209,26 @@ async function copy() {
             <div v-else-if="c.type === 'form' && forms[c.id]" class="card">
               <div class="card-head"><Icon name="edit" :size="16" style="color: #0a9e95" /> {{ c.title }}</div>
               <div v-if="c.description" class="card-desc">{{ c.description }}</div>
+              <template v-if="c.intake">
+                <div class="card-desc">{{ c.intake.hint }}</div>
+                <div class="card-actions">
+                  <label class="btn outline sm">{{ forms[c.id].uploading ? '上传中…' : c.intake.label }}
+                    <input hidden multiple type="file" :disabled="forms[c.id].uploading || forms[c.id].submitting" @change="attach(c, $event)" />
+                  </label>
+                </div>
+                <div v-for="m in forms[c.id].materials" :key="m.id" class="card-desc">
+                  {{ m.name }} · {{ Object.keys(m.facts).length ? '已提取，请核对' : '未提取到事实，请手动填写' }}
+                </div>
+                <div v-if="forms[c.id].review" class="card-desc">{{ hints(c) }}</div>
+              </template>
               <div class="form-grid">
-                <div v-for="f in c.fields" :key="f.name" class="field" :class="{ full: f.type === 'textarea' || f.type === 'multiselect' }">
+                <div v-for="f in visibleFields(c)" :key="f.name" class="field" :class="{ full: f.business || f.type === 'textarea' || f.type === 'multiselect' }">
                   <label>{{ f.label }}<i v-if="f.required">*</i></label>
-                  <textarea v-if="f.type === 'textarea'" v-model="forms[c.id].values[f.name]" :placeholder="f.placeholder || ''"></textarea>
+                  <div v-if="f.type === 'radio'" class="ms-row" role="radiogroup" :aria-label="f.label">
+                    <button v-for="o in f.options" :key="o" type="button" role="radio" :aria-checked="forms[c.id].values[f.name] === o"
+                      class="ms-chip" :class="{ on: forms[c.id].values[f.name] === o }" @click="forms[c.id].values[f.name] = o">{{ o }}</button>
+                  </div>
+                  <textarea v-else-if="f.type === 'textarea'" v-model="forms[c.id].values[f.name]" :placeholder="f.placeholder || ''"></textarea>
                   <select v-else-if="f.type === 'select'" v-model="forms[c.id].values[f.name]">
                     <option v-for="o in f.options || []" :key="o" :value="o">{{ o }}</option>
                   </select>
@@ -156,10 +236,21 @@ async function copy() {
                     <span v-for="o in f.options || []" :key="o" class="ms-chip" :class="{ on: forms[c.id].values[f.name].includes(o) }" @click="toggleMs(c, f, o)">{{ o }}</span>
                   </div>
                   <input v-else v-model="forms[c.id].values[f.name]" :type="f.type === 'number' ? 'number' : (f.type === 'date' ? 'date' : 'text')" :placeholder="f.placeholder || ''" />
+                  <div v-for="m in differences(c, f)" :key="m.id" class="card-desc">
+                    {{ m.name }} 中为 {{ m.facts[f.name] }}，与填写值不同。
+                    <button class="btn outline sm" @click="forms[c.id].values[f.name] = m.facts[f.name]">使用材料值</button>
+                    <label><input type="checkbox" :checked="forms[c.id].checks[m.id]?.[f.name] === String(forms[c.id].values[f.name])"
+                      @change="acknowledge(c, m.id, f.name, $event)" />已核对，以填写值为准</label>
+                  </div>
                 </div>
               </div>
-              <div class="card-actions">
-                <button class="btn grad" :disabled="forms[c.id].submitting" @click="submitForm(c)">
+              <div v-if="c.intake && !forms[c.id].review" class="card-actions">
+                <button class="btn grad" :disabled="forms[c.id].uploading" @click="reviewFacts(c)">下一步 · 核对事实</button>
+                <button class="btn outline" :disabled="forms[c.id].uploading" @click="reviewFacts(c, true)">跳过并核对事实</button>
+              </div>
+              <div v-else class="card-actions">
+                <button v-if="c.intake" class="btn outline" :disabled="forms[c.id].submitting" @click="forms[c.id].review = false">返回问题</button>
+                <button class="btn grad" :disabled="forms[c.id].submitting || forms[c.id].uploading" @click="submitForm(c)">
                   {{ forms[c.id].submitting ? '处理中…' : (c.submitLabel || '提交') }}
                 </button>
               </div>

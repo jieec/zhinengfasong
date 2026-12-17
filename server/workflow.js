@@ -91,6 +91,13 @@ module.exports = function workflow(deps) {
         if (input[field.name] == null && field.value != null) input[field.name] = field.value;
       }
       const issues = intake.errors(input, kind, data);
+      if (defaults.intake) {
+        const ids = [...new Set([...(data.materials || []).map(m => m.id), ...(Array.isArray(body.fileIds) ? body.fileIds : [])])];
+        requireStep(ids.every(id => typeof id === 'string' && id), '请核对材料编号');
+        defaults.intake.materials = ids.map(id => intake.material(lookup('files', id, user.id)));
+        intake.checkMaterials(defaults, input, issues);
+        input.materials = defaults.intake.materials;
+      }
       if (Object.keys(issues).length) retryCard = intake.restore(defaults, input, issues);
     }
     if (kind === 'negotiation_call' && task?.status === 'negotiation_ready') {
@@ -103,7 +110,7 @@ module.exports = function workflow(deps) {
     const value = kind === 'collection_confirm' ? (cents(input.total) - cents(input.paid)) / 100 :
       kind === 'filing_create' ? amount(body.amount) : filing?.amount ?? (task ? data.unpaid ?? data.amount : input.amount);
     const report = kind === 'collection_remind' && task?.status === 'facts_confirmed' && data.confirmedFacts &&
-      (!data.reviewId || approved(data.reviewId, user.id)) ? collectionReport(data, task.id) : null;
+      data.paymentAgreement !== '没有书面约定' && (!data.reviewId || approved(data.reviewId, user.id)) ? collectionReport(data, task.id) : null;
     return { task, doc, filing, data, amount: value, input, retryCard, report,
       expertApproved: data.reviewAmount === value && approved(data.reviewId, user.id),
       phone: strategy ? input.phone : data.phone,
@@ -304,13 +311,16 @@ module.exports = function workflow(deps) {
       const creditor = trim(body.creditor), debtor = trim(body.debtor), account = trim(body.account);
       const dueDate = trim(body.dueDate);
       const phone = trim(body.phone), contact = trim(body.contact || body.counterpartyName), email = trim(body.email);
-      const facts = legal.collectionFacts('', [], { creditor, debtor, account, email, total, paid, dueDate, contractNo: trim(body.contractNo) });
+      const facts = legal.collectionFacts('', [], { creditor, debtor, account, email, total, paid, dueDate, contractNo: trim(body.contractNo),
+        ...intake.answers(kind, body) });
+      facts.materials = body.materials;
+      facts.files = body.materials.map(m => m.name);
       const bd = playbook.interestBreakdown(facts);
       reviewAmount(unpaid);
       move('facts_confirmed', { ...facts, amount: unpaid, demo: false, counterpartyName: contact, contact, phone, confirmedFacts: true, interestDetail: bd,
         origins: { ...d.origins, parties: 'confirmed', amounts: 'confirmed', dueDate: dueDate ? 'confirmed' : 'pending', contacts: 'confirmed' },
         interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue });
-      return result('欠款信息已确认，请选择下一步。');
+      return result('欠款信息已确认。' + intake.advice(d) + '请选择下一步。');
     }
     if (kind === 'collection_remind') {
       at('facts_confirmed');
@@ -319,10 +329,10 @@ module.exports = function workflow(deps) {
       const reminder = document('首轮催款提醒', '首轮友好提醒 · ' + d.debtor,
         playbook.reminderScript({ ...d, schedule }, d.interestDetail));
       move('reminder_ready', { reminderDocId: reminder.id, schedule });
-      const summary = ['核算摘要', ctx.reportText || collectionReport(d, task.id).text,
+      const summary = ['核算摘要', legal.causeText(d), intake.advice(d), ctx.reportText || collectionReport(d, task.id).text,
         'D+3 提醒期限 ' + schedule.reminder, 'D+7 跟进日 ' + schedule.escalation];
       return result('首轮提醒已准备，请核对后选择发送方式。', [
-        noteCard(summary.join(' · ')), stepsCard('阶梯式催款进度', collectionSteps(task.status)), deliver(reminder)]);
+        noteCard(rules.mask(summary.filter(Boolean).join(' · '))), stepsCard('阶梯式催款进度', collectionSteps(task.status)), deliver(reminder)]);
     }
     if (kind === 'collection_dispatch' || kind === 'collection_call') {
       at('reminder_ready');
@@ -478,8 +488,10 @@ module.exports = function workflow(deps) {
       for (const k of ['creditor','debtor','account','email','counterpartyName','phone','counterpartyTitle',
         'scenario','attitude','goal','bottomLine','concession']) info[k] = trim(body[k] ?? d[k]);
       const dueDate = trim(body.dueDate);
-      const { overdueDays } = legal.collectionFacts('', [], { total, paid, dueDate });
-      const data = { ...info, confirmedFacts: true, total, paid, unpaid: value, amount: value,
+      const { overdueDays } = legal.collectionFacts('', [], { total, paid, dueDate, paymentAgreement: d.paymentAgreement });
+      const data = { ...info, ...intake.answers(kind, body), materials: body.materials, files: body.materials.map(m => m.name),
+        debtCause: d.debtCause, debtCauseOther: d.debtCauseOther, paymentAgreement: d.paymentAgreement, debtorType: d.debtorType,
+        confirmedFacts: true, total, paid, unpaid: value, amount: value,
         contractNo: d.contractNo, dueDate, overdueDays, schedule: d.schedule,
         parentTaskId: source?.id || d.parentTaskId, priorAction: source ? prior(d) : d.priorAction };
       if (!task || source) start('negotiation', '谈判 · ' + info.debtor);
@@ -488,6 +500,8 @@ module.exports = function workflow(deps) {
       move('negotiation_ready', { ...data, outlineDocId: outline.id });
       const report = ['谈判大纲', '尚欠本金 ' + money(d.unpaid), '目标 ' + d.goal, '底线 ' + d.bottomLine,
         '可让步范围 ' + d.concession, '已采取措施 ' + (d.priorAction || '暂无执行记录')];
+      const suggestion = intake.negotiationAdvice(d);
+      if (suggestion) report.push(suggestion);
       return result('请核对大纲和被叫信息。', [noteCard(rules.mask(report.join(' · '))), deliver(outline)]);
     }
     if (kind === 'negotiation_call') {
@@ -583,7 +597,11 @@ module.exports = function workflow(deps) {
       const missing = Object.values(issues);
       const filingId = d.filingId || uid('fil_');
       if (!missing.length) {
-        f.interest = legal.collectionFacts('', [], { total: f.amount, paid: 0, dueDate: f.dueDate }).interest;
+        if (task.type !== 'filing') {
+          f.paymentAgreement = d.paymentAgreement;
+          f.facts = [legal.causeText(d), f.facts].filter(Boolean).join('。');
+        }
+        if (f.paymentAgreement !== '没有书面约定') f.interest = legal.collectionFacts('', [], { total: f.amount, paid: 0, dueDate: f.dueDate }).interest;
       }
       const status = missing.length ? '待补材料' : '预审通过';
       db.prepare('INSERT INTO filings (id,user_id,task_id,conv_id,court,cause,plaintiff,defendant,amount,status,data,created_at,updated_at) ' +
