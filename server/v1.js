@@ -9,7 +9,7 @@ const rules = require('./rules');
 module.exports = function createV1(ctx) {
   const {
     db, legal, buildDocx, extractDocxText, now, uid, sha256, parseJson, publicUser,
-    createTask, updateTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
+    createTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
     buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
     buildNegotiationForm, buildLaborForm, buildConsultResponse, UPLOAD_DIR, DATA_DIR,
     readJson, json, readBody, agents, quota,

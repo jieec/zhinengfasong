@@ -51,6 +51,9 @@ async function submitForm(card) {
   st.submitting = true;
   try {
     const payload = { ...st.values, taskId: card.taskId || '', convId: card.convId || (chat.current && chat.current.id) || '' };
+    if (card.action === 'negotiation_strategy' || card.action === 'filing_create' || card.action === 'lawyer_letter_create') payload.formId = card.id;
+    if (card.callId) payload.callId = card.callId;
+    if (card.action === 'negotiation_terms' && /^确认/.test(card.submitLabel)) payload.confirmed = true;
     await chat.runAction(card.action, payload);
   } catch (e) { ui.toast(e.message, 'err'); } finally { st.submitting = false; }
 }
@@ -63,8 +66,9 @@ async function onButton(b) {
   const { label, action, ...rest } = b;
   try {
     await chat.runAction(action, {
-      docId: '', taskId: (chat.current && chat.current.id) || '', filingId: '', to: '', question: '',
+      docId: '', taskId: '', filingId: '', to: '', question: '',
       ...rest,
+      confirmed: /^确认/.test(label) && ['negotiation_call', 'doc_seal', 'filing_submit'].includes(action),
       convId: chat.current && chat.current.id,
     });
   } catch (e) { ui.toast(e.message, 'err'); }

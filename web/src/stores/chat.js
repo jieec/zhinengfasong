@@ -142,6 +142,15 @@ export const useChatStore = defineStore('chat', {
       }
     },
     async runAction(kind, payload = {}) {
+      if (['collection_send', 'collection_dispatch', 'collection_call'].includes(kind)) {
+        const { document } = await api.get('/documents/' + payload.docId);
+        const phoneOnly = kind === 'collection_call' || payload.phoneOnly;
+        const recipient = [!phoneOnly && payload.to, payload.callee].filter(Boolean).join('、');
+        if (!recipient || !document?.content) throw Error('缺少收件人或文书，无法确认发送');
+        const verb = phoneOnly ? '电话提醒' : kind === 'collection_dispatch' ? '邮件及电话提醒' : '发送';
+        if (!window.confirm('确认模拟' + verb + '？\n接收方：' + recipient + '\n' + document.title + '\n\n' + document.content)) return;
+        payload = { ...payload, confirmed: true };
+      }
       const r = await api.post('/actions/' + kind, { convId: this.current ? this.current.id : '', ...payload });
       if (r && r.message) {
         const m = r.message;

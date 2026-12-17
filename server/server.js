@@ -91,14 +91,9 @@ function convMessages(convId) {
 }
 function createTask(userId, convId, type, title, data = {}) {
   const id = uid('task_');
-  db.prepare('INSERT INTO tasks (id, user_id, conv_id, type, title, status, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)').run(id, userId, convId || null, type, title, 'open', JSON.stringify(data), now(), now());
+  if (!data.flow) data.flow = { stage: 'open', stageAt: now(), history: [{ stage: 'open', at: now() }] };
+  db.prepare('INSERT INTO tasks (id, user_id, conv_id, type, title, status, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)').run(id, userId, convId || null, type, title, data.flow.stage, JSON.stringify(data), now(), now());
   return id;
-}
-function updateTask(taskId, data, status) {
-  const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-  if (!t) return;
-  const merged = Object.assign(parseJson(t.data, {}), data || {});
-  db.prepare('UPDATE tasks SET data = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ?').run(JSON.stringify(merged), status || null, now(), taskId);
 }
 function createDoc(userId, { taskId, convId, docType, title, content, sealed = 0 }) {
   title = rules.mask(title);
@@ -129,65 +124,25 @@ function noteCard(text) { return { type: 'note', id: uid('note_'), text }; }
 function stepsCard(title, steps) { return { type: 'steps', id: uid('steps_'), title, steps }; }
 
 /* ---------------- 催款流程状态机辅助 ---------------- */
-const FLOW_DONE = {
-  facts_ready: 1, reminder_ready: 1, reminder_sent: 2, letter_ready: 2, letter_sent: 3,
-  lawyer_letter_ready: 3, lawyer_letter_sent: 4, filed: 5,
-  negotiation_ready: 1, negotiation_called: 1, negotiation_done: 1, agreement: 1,
-};
 function collectionSteps(stage) {
-  const done = FLOW_DONE[stage] != null ? FLOW_DONE[stage] : 1;
-  const items = [
-    '事实抽取与金额核算（本金 / 逾期利息 / 违约金）',
-    '首轮友好提醒（邮件 + AI 外呼双轨 · 5% 滞纳金减免）',
-    '正式催款函（D+3 未回复）',
-    '盖章版律师函（D+7 未回复 / 明确拒绝）',
-    'AI 线上立案（起诉状 + 证据目录 + 预审提交）',
+  const stages = [
+    ['核对事实', 'facts_confirmed'], ['准备首轮提醒', 'reminder_ready'], ['邮件与电话双轨', 'reminder_sent'],
+    ['正式催款函', 'letter_sent'], ['律师审核、盖章与发送', 'lawyer_letter_sent'], ['线上立案', 'filed'],
   ];
-  return items.map((label, i) => ({ label, status: i < done ? 'done' : i === done ? 'active' : 'pending' }));
+  const done = stages.findIndex(([, target]) => target === stage);
+  return stages.map(([label], i) => ({ label, status: i <= done ? 'done' : i === done + 1 ? 'active' : 'pending' }));
 }
-function advanceFlow(taskId, stage, extra = {}, status) {
-  if (!taskId) return null;
-  const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-  if (!t) return null;
-  const data = parseJson(t.data, {});
-  const flow = Object.assign({ stage: '', history: [] }, data.flow || {});
-  flow.stage = stage; flow.stageAt = now();
-  flow.history = (flow.history || []).concat([{ stage, at: now() }]);
-  const merged = Object.assign({}, data, extra, { flow });
-  db.prepare('UPDATE tasks SET data = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ?').run(JSON.stringify(merged), status || null, now(), taskId);
-  return merged;
-}
-function getTaskData(userId, taskId) {
-  if (!taskId) return null;
-  const t = db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?').get(taskId, userId);
-  return t ? { task: t, data: parseJson(t.data, {}) } : null;
-}
-function taskFacts(userId, taskId) {
-  const t = getTaskData(userId, taskId);
-  if (!t) return null;
-  const d = t.data;
-  const bd = playbook.interestBreakdown(d);
-  return Object.assign({
-    creditor: '智数科技有限公司',
-    debtor: d.debtor || d.counterpartyName || '欠款方（待确认）',
-    total: d.total || d.unpaid || d.amount || 0,
-    paid: d.paid || 0,
-    unpaid: d.unpaid || d.amount || 0,
-    account: '中国工商银行北京中关村支行 0200 0012 0920 0000 888',
-    email: d.email || 'legal@debtor-demo.com',
-    contractNo: d.contractNo || `HT-${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}01`,
-  }, d, { interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue, interestDetail: bd });
-}
+
 function callTranscriptDoc(call, facts = {}) {
   return [
     `## AI 外呼记录`, ``,
     `- 外呼编号：${call.callId}`, `- 被叫：${call.contact}（${call.to}）`, `- 债务人：${call.debtor || facts.debtor || '—'}`,
     `- 外呼时间：${new Date(call.startedAt).toLocaleString('zh-CN')}`, `- 通话时长：${call.durationSec} 秒`,
-    `- 接通状态：已接通`, `- 录音编号：${call.recordingNo}`,
-    `- 录音文件：${call.recordingFile}（演示环境；生产环境对接外呼/ASR 后可直接播放与下载）`,
+    `- 接通状态：${call.connected ? "已接通" : "未接通"}`, `- 录音编号：${call.recordingNo || "无"}`,
+    `- 录音文件：${call.recordingFile || "无"}（演示环境；生产环境对接外呼/ASR 后可直接播放与下载）`,
     `- 拨打轮次：第 ${call.retry} 次`, `- 通话结果：${call.resultLabel}`, ``,
     `### 通话转写`, ``, call.transcript, ``,
-    `（通话录音及转写文本已自动归档至证据链，含哈希存证。）`,
+    call.connected ? '（通话录音及转写文本已自动归档至证据链，含哈希存证。）' : '未接通，无通话转写。',
   ].join('\n');
 }
 
@@ -195,34 +150,40 @@ function callTranscriptDoc(call, facts = {}) {
 function buildCollectionResponse(user, conv, content, files, options) {
   const fileText = files.map((f) => f.text || '').join('\n');
   const facts = legal.collectionFacts(content + '\n' + fileText, files);
+  const demo = /演示数据|示例数据|模拟数据|示例金额/.test(content + fileText);
   const bd = playbook.interestBreakdown(facts);
   Object.assign(facts, { interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue, interestDetail: bd });
   const taskId = createTask(user.id, conv.id, 'collection', `智能催款 · ${facts.debtor}`, Object.assign({}, facts, {
+    confirmedFacts: false,
+    origins: { amounts: demo ? 'demo' : facts.total ? 'extracted' : 'pending', dueDate: demo ? 'demo' : facts.dueDate ? 'extracted' : 'pending',
+      parties: /待确认/.test(facts.debtor) ? 'pending' : 'extracted', contacts: 'pending' },
     flow: { stage: 'facts_ready', stageAt: now(), history: [{ stage: 'facts_ready', at: now() }] },
   }));
   const fields = [
     { name: 'creditor', label: '债权人（我方）', type: 'text', value: facts.creditor, required: true },
-    { name: 'debtor', label: '债务人全称', type: 'text', value: facts.debtor, required: true },
-    { name: 'total', label: '合同/发票总额（元）', type: 'number', value: facts.total, required: true },
-    { name: 'paid', label: '已付金额（元）', type: 'number', value: facts.paid, required: true },
-    { name: 'dueDate', label: '约定付款日期', type: 'date', value: facts.dueDate, required: false },
+    { name: 'debtor', label: '债务人全称', type: 'text', value: demo || /待确认/.test(facts.debtor) ? '' : facts.debtor, required: true },
+    { name: 'total', label: '合同/发票总额（元）', type: 'number', value: demo ? '' : (facts.total || ''), required: true },
+    { name: 'paid', label: '已付金额（元）', type: 'number', value: demo ? '' : facts.paid, required: true },
+    { name: 'dueDate', label: '约定付款日期', type: 'date', value: demo ? '' : facts.dueDate, required: false },
     { name: 'account', label: '收款账户', type: 'text', value: facts.account, required: true },
-    { name: 'email', label: '对方接收邮箱', type: 'text', value: facts.email, required: false },
+    { name: 'email', label: '对方接收邮箱', type: 'text', value: facts.email, required: true },
+    { name: 'contact', label: '对方联系人姓名', type: 'text', required: true },
+    { name: 'phone', label: '对方联系电话', type: 'text', required: true },
+    { name: 'contractNo', label: '合同编号（如有）', type: 'text' },
   ];
   const text = [
-    legal.collectionSummary(facts),
+    demo ? '演示数据仅供预览，请重新填写真实事实。' : legal.collectionSummary(facts),
     '',
     '### 逾期利息 / 违约金计算明细',
-    ...(bd.days ? playbook.breakdownLines(bd) : ['- 尚未逾期或未填写约定付款日期，暂未计算利息与违约金（填写日期后自动核算）。']),
+    ...(bd.days && !demo ? playbook.breakdownLines(bd) : ['- 尚未逾期或未填写约定付款日期，暂未计算利息与违约金（填写日期后自动核算）。']),
     '',
-    bd.days ? `建议采用阶梯式催款：先以「首轮友好提醒（邮件 + AI 外呼双轨）」沟通，本周内结清可享违约金 5% 减免，减免金额：${legal.fmtMoney(bd.waiver)} 元；7 天无回应或明确拒绝的，升级盖章版律师函；仍无果则转 AI 线上立案。`
-      : '建议先核对付款日期和主体，再经人工确认发出友好提醒。暂不计算利息、违约金及减免金额。',
+    '确认后准备首轮提醒，经人工确认后邮件与电话双轨跟进，再按正式催款函、律师函、立案顺序处理。',
   ].join('\n');
   const cards = [
-    formCard('form_collection', '确认欠款信息', '请逐项核对欠款方全称、金额、约定付款日期与收款账户，确认后系统将核算利息/违约金并生成催款函与阶梯式催款路径。', fields, '确认信息并生成催款函', 'collection_confirm', { taskId, convId: conv.id }),
+    formCard('form_collection', '确认欠款信息', '请逐项核对欠款方全称、金额、约定付款日期与收款账户，确认后进入首轮提醒准备阶段。', fields, '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id }),
     stepsCard('阶梯式催款路径', collectionSteps('facts_ready')),
   ];
-  const manualReview = rules.needsReview(facts.unpaid);
+  const manualReview = !demo && rules.needsReview(facts.unpaid);
   if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
   const amount = n => legal.fmtMoney(n) + ' 元';
   const metrics = {
@@ -233,7 +194,7 @@ function buildCollectionResponse(user, conv, content, files, options) {
     '逾期利息': amount(bd.interest), '违约金': amount(bd.penalty),
     '合计应付款项': amount(bd.totalDue), '减免金额': amount(bd.waiver),
   });
-  return { intent: 'collection', text, cards, taskId, manualReview, metrics };
+  return { intent: 'collection', text, cards, taskId, manualReview, metrics: demo ? {} : metrics };
 }
 
 function buildContractResponse(user, conv, content, files, options) {
@@ -288,12 +249,12 @@ function buildLawyerLetterForm(user, conv, content) {
   const cards = [
     formCard('form_lawyer_letter', '起草律师函', '请填写委托方、收函方与诉求，生成后需由合作律所律师审核并盖章。',
       [
-        { name: 'creditor', label: '委托方（我方）', type: 'text', value: '智数科技有限公司', required: true },
+        { name: 'creditor', label: '委托方（我方）', type: 'text', value: '', required: true },
         { name: 'debtor', label: '收函方（对方全称）', type: 'text', value: debtor || '', placeholder: '如：北京某某商贸有限公司', required: true },
         { name: 'amount', label: '涉及金额（元）', type: 'number', value: a.unpaid || a.total || 0, required: true },
         { name: 'dueDate', label: '付款/履行期限', type: 'date', value: '', required: false },
-        { name: 'firm', label: '合作律所', type: 'text', value: '北京京诚律师事务所', required: true },
-        { name: 'lawyer', label: '经办律师', type: 'text', value: '周明远 律师', required: true },
+        { name: 'email', label: '收件邮箱', type: 'text', required: true },
+        { name: 'account', label: '收款账户', type: 'text', required: true },
       ], '生成律师函', 'lawyer_letter_create', { convId: conv.id }),
   ];
   return { intent: 'lawyer_letter', text: '我可以为您起草律师函。请确认下方信息，生成后支持在线预览、Word 下载，并可在合作律所审核后模拟电子签章与送达。', cards };
@@ -305,13 +266,15 @@ function buildFilingForm(user, conv, content, preset = {}) {
   const cards = [
     formCard('form_filing', 'AI 线上立案 · 填写案件信息', '描述纠纷或核对以下信息，AI 将生成起诉状、证据目录并完成材料预审。',
       [
-        { name: 'plaintiff', label: '原告（名称/姓名）', type: 'text', value: preset.plaintiff || '智数科技有限公司', required: true },
+        { name: 'plaintiff', label: '原告（名称/姓名）', type: 'text', value: preset.plaintiff || '', required: true },
         { name: 'defendant', label: '被告（名称/姓名）', type: 'text', value: debtor, placeholder: '如：北京某某商贸有限公司', required: true },
         { name: 'cause', label: '案由', type: 'select', value: preset.cause || '买卖合同纠纷', options: ['买卖合同纠纷', '民间借贷纠纷', '服务合同纠纷', '劳动争议', '房屋租赁合同纠纷', '其他'], required: true },
         { name: 'amount', label: '诉讼标的额（元）', type: 'number', value: preset.amount || a.unpaid || a.total || 0, required: true },
-        { name: 'court', label: '管辖法院', type: 'text', value: preset.court || '北京市朝阳区人民法院', required: true },
+        { name: 'court', label: '管辖法院', type: 'text', value: preset.court || '', required: true },
         { name: 'dueDate', label: '应付款日期', type: 'date', value: preset.dueDate || '', required: false },
-        { name: 'facts', label: '事实与理由', type: 'textarea', value: preset.facts || '', placeholder: '简要描述纠纷经过、欠款金额、催告情况等；留空将由 AI 根据金额与案由生成。', required: false },
+        { name: 'facts', label: '事实与理由', type: 'textarea', value: preset.facts || '', placeholder: '简要描述纠纷经过、欠款金额、催告情况等。', required: false },
+        { name: 'materials', label: '主体、证据及签章材料', type: 'select', options: ['待核对', '已核对'], value: preset.materials || '待核对' },
+        { name: 'authority', label: '管辖及代理授权', type: 'select', options: ['待核对', '已核对'], value: preset.authority || '待核对' },
       ], '生成起诉材料并预审', 'filing_create', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
   return { intent: 'filing', manualReview: rules.needsReview(preset.amount || a.unpaid || a.total), text: '已进入 AI 全流程线上立案。请核对案件信息，我将生成民事起诉状、证据目录，完成材料预审校验，并模拟人民法院在线服务提交过程。', cards };
@@ -330,16 +293,22 @@ function buildNegotiationForm(user, conv, content, preset = {}) {
   const cards = [
     formCard('form_negotiation', '电话谈判 · 沟通前信息收集', desc,
       [
+        { name: 'creditor', label: '债权人', type: 'text', value: preset.creditor || '', required: true },
+        { name: 'debtor', label: '债务人', type: 'text', value: preset.debtor || legal.extractDebtor(content), required: true },
+        { name: 'account', label: '收款账户', type: 'text', value: preset.account || '', required: true },
+        { name: 'email', label: '收件邮箱', type: 'text', value: preset.email || '', required: true },
+        { name: 'total', label: '总额（元）', type: 'number', value: preset.total ?? (a.total || ''), required: true },
+        { name: 'paid', label: '已付（元）', type: 'number', value: preset.paid ?? a.paid, required: true },
         { name: 'counterpartyName', label: '对方联系人姓名', type: 'text', value: preset.counterpartyName || '', placeholder: '如：李强（不能填写“对方负责人”）', required: true },
         { name: 'counterpartyTitle', label: '对方职务', type: 'text', value: preset.counterpartyTitle || '财务负责人', required: false },
         { name: 'phone', label: '对方联系电话', type: 'text', value: preset.phone || '', placeholder: '11 位手机号或带区号座机', required: true },
         { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '货款催收', options: ['货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
-        { name: 'amount', label: '涉及金额（元）', type: 'number', value: amount, required: false },
+        { name: 'amount', label: '尚欠本金（元）', type: 'number', value: amount, required: true },
         { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '尚未沟通', options: ['尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
-        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '7 日内取得明确还款承诺并书面确认', required: true },
-        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '不得口头无限期拖延；至少先付 30% 并书面确认余款期限，否则转律师函/诉讼', required: true },
-        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '可减免 5% 违约金；可接受分 3 期，但须签署书面还款协议', required: true },
-      ], '生成《谈判大纲》', 'negotiation_strategy', { convId: conv.id, taskId: preset.taskId || '' }),
+        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '取得明确还款承诺并书面确认', required: true },
+        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '须书面确认首期及余款安排', required: true },
+        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '可协商分期，具体条件另行书面确认', required: true },
+      ], '确认事实并生成《谈判大纲》', 'negotiation_strategy', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
   return {
     intent: 'negotiation', manualReview: rules.needsReview(amount),
@@ -377,37 +346,7 @@ async function buildConsultResponse(user, conv, content, files, options, intentL
 /* ---------------- action handlers ---------------- */
 // 对外动作只信任服务端保存的标的额和外呼联系人，不能用请求中的低金额覆盖。
 function actionContext(kind, user, body) {
-  if (kind === 'filing_submit') {
-    return db.prepare('SELECT amount FROM filings WHERE id = ? AND user_id = ?').get(body.filingId || '', user.id) || {};
-  }
-  if (kind === 'collection_confirm') {
-    const facts = legal.collectionFacts('', [], {
-      creditor: body.creditor, debtor: body.debtor, total: Number(body.total), paid: Number(body.paid),
-      dueDate: body.dueDate, account: body.account, email: body.email,
-    });
-    if (body.unpaid != null && body.unpaid !== '') facts.unpaid = Number(body.unpaid);
-    return { facts, amount: facts.unpaid };
-  }
-  if (kind === 'filing_create' || kind === 'lawyer_letter_create') return { amount: body.amount };
-  const task = getTaskData(user.id, body.taskId)?.data || {};
-  if (kind === 'negotiation_strategy') {
-    return {
-      counterpartyName: body.counterpartyName || task.counterpartyName,
-      phone: body.phone || task.phone,
-      amount: body.amount != null && body.amount !== '' ? body.amount : task.unpaid || task.amount,
-    };
-  }
-  const amount = task.unpaid ?? task.amount;
-  if (body.docId && ['collection_send', 'collection_dispatch', 'doc_seal'].includes(kind)) {
-    const doc = db.prepare('SELECT task_id, content FROM documents WHERE id = ? AND user_id = ?').get(body.docId, user.id);
-    const linked = getTaskData(user.id, doc?.task_id)?.data;
-    return {
-      amount,
-      manualReview: rules.needsReview(linked?.unpaid ?? linked?.amount) || !!doc?.content?.startsWith(rules.MANUAL_DRAFT),
-      unmaskedDocument: kind !== 'doc_seal' && !!doc?.content && rules.mask(doc.content) !== doc.content,
-    };
-  }
-  return { ...task, amount };
+  return workflow.supports(kind) ? workflow.context(kind, user, body) : {};
 }
 
 function actionMessage(user, body, text, cards, extra = {}) {
@@ -426,438 +365,7 @@ async function handleAction(kind, user, body, { review, manualReview, context })
   const push = (text, cards, extra) => actionMessage(user, body, prefix + text, cards, { ...extra, manualReview });
   const draftDoc = doc => createDoc(user.id, { ...doc, content: prefix + doc.content });
 
-  if (kind === 'collection_confirm') {
-    const taskId = body.taskId;
-    const facts = context.facts;
-    const bd = playbook.interestBreakdown(facts);
-    Object.assign(facts, { interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue, interestDetail: bd });
-    const text = legal.genCollectionLetter(facts);
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '催款函', title: `催款函 · ${facts.debtor}`, content: text });
-    if (taskId) advanceFlow(taskId, 'letter_ready', facts, 'letter_ready');
-    const summary = `已根据确认信息核算欠款并生成《催款函》：欠款本金 **${legal.fmtMoney(facts.unpaid)} 元**${bd.days ? `，逾期 ${bd.days} 天，逾期利息 ${legal.fmtMoney(bd.interest)} 元、违约金 ${legal.fmtMoney(bd.penalty)} 元，合计应付款项 **${legal.fmtMoney(bd.totalDue)} 元**` : ''}。\n\n建议先执行「首轮友好提醒（邮件 + AI 外呼双轨，本周内结清可享违约金 5% 减免，约 ${legal.fmtMoney(bd.waiver)} 元）」；7 天无回应或明确拒绝的，再升级盖章版律师函。发送前请核对主体、金额与收款账户。`;
-    const cards = [
-      docCard(doc, { summary: '已生成催款函，可预览并下载 Word 文件', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      stepsCard('阶梯式催款进度', collectionSteps('letter_ready')),
-      actionsCard('下一步动作', [
-        { label: '生成首轮友好提醒（含 5% 减免话术）', action: 'collection_remind', taskId },
-        { label: `发送催款函到 ${facts.email || '对方邮箱'}`, action: 'collection_send', docId: doc.id, to: facts.email, taskId },
-        { label: 'AI 外呼提醒（模拟）', action: 'collection_call', taskId, callKind: 'reminder' },
-        { label: '生成盖章版律师函', action: 'lawyer_letter', taskId },
-        { label: '定制电话谈判大纲', action: 'negotiation_from_task', taskId },
-        { label: '转 AI 线上立案', action: 'filing_from_task', taskId },
-      ]),
-    ];
-    if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'collection_remind') {
-    const taskId = body.taskId || '';
-    const facts = taskFacts(user.id, taskId);
-    if (!facts) return { error: '催款任务不存在，请先完成欠款信息确认' };
-    const bd = facts.interestDetail;
-    const content = playbook.reminderScript(facts, bd);
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '首轮催款提醒', title: `首轮友好提醒（邮件+电话话术） · ${facts.debtor}`, content });
-    advanceFlow(taskId, 'reminder_ready', { reminderDocId: doc.id }, 'reminder_ready');
-    const summary = `已生成《首轮友好提醒方案》：包含邮件正文、电话话术、5% 滞纳金减免规则与 D+3 / D+7 跟进节奏。\n\n- 限时减免：本周内一次性结清，可减免违约金 5%（约 ${legal.fmtMoney(bd.waiver)} 元），实际应付 **${legal.fmtMoney(bd.waiverTotal)} 元**；\n- 双轨触达：邮件发送至 ${facts.email || '对方邮箱'}，同时由 AI 外呼模拟法务语气致电经办人，全程录音存档；\n- 通话录音与沟通记录将自动纳入证据链。`;
-    const cards = [
-      docCard(doc, { summary: '含邮件正文、电话话术、减免规则与阶梯跟进节奏', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      stepsCard('阶梯式催款进度', collectionSteps('reminder_ready')),
-      actionsCard('下一步动作', [
-        { label: '邮件 + AI 外呼双轨发送（模拟）', action: 'collection_dispatch', taskId, docId: doc.id, to: facts.email || '', attitude: '愿意协商' },
-        { label: '7 天无回应 · 升级律师函', action: 'collection_escalate', taskId },
-        { label: '定制电话谈判大纲', action: 'negotiation_from_task', taskId },
-      ]),
-    ];
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'collection_dispatch') {
-    const taskId = body.taskId || '';
-    const facts = taskFacts(user.id, taskId);
-    if (!facts) return { error: '催款任务不存在' };
-    const q = quota.consume(user, 'call');
-    if (!q.ok) return { error: q.error };
-    const bd = facts.interestDetail;
-    const to = body.to || facts.email || 'legal@debtor-demo.com';
-    const doc = body.docId ? db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(body.docId, user.id) : null;
-    if (doc) db.prepare('UPDATE documents SET sent_to = ?, sent_at = ? WHERE id = ?').run(to, now(), doc.id);
-    const emailBody = [
-      `主题：关于${facts.contractNo ? `《购销合同》（${facts.contractNo}）` : '双方合作'}项下款项的付款提醒（本周内结清可享 5% 滞纳金减免）`,
-      `收件人：${to}`, `发送时间：${now()}`,
-      `正文要点：尚欠本金 ${legal.fmtMoney(bd.principal)} 元，逾期 ${bd.days} 天，逾期利息 ${legal.fmtMoney(bd.interest)} 元、违约金 ${legal.fmtMoney(bd.penalty)} 元；本周内一次性结清可减免违约金 5%（约 ${legal.fmtMoney(bd.waiver)} 元），实际应付 ${legal.fmtMoney(bd.waiverTotal)} 元。`,
-    ].join('\n');
-    addEvidence(user.id, { taskId, name: '首轮提醒邮件发送记录', kind: '送达记录', source: '邮件（演示环境）', content: emailBody });
-    const call = playbook.simulateCall({ kind: 'reminder', facts, attitude: body.attitude || '愿意协商' });
-    const callDoc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录 · ${call.callId}`, content: callTranscriptDoc(call, facts) });
-    addEvidence(user.id, { taskId, name: `通话录音 ${call.recordingNo}（${call.recordingFile}）`, kind: '通话录音', source: 'AI 外呼系统（演示）', content: call.transcript });
-    const nextAt = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-    advanceFlow(taskId, 'reminder_sent', {
-      reminderSentAt: now(), reminderTo: to, reminderDocId: body.docId || facts.reminderDocId || '',
-      lastCall: { callId: call.callId, recordingNo: call.recordingNo, recordingFile: call.recordingFile, durationSec: call.durationSec, attitude: call.attitude, result: call.resultLabel },
-      nextFollowUpAt: nextAt,
-    }, 'reminder_sent');
-    const steps = [
-      { label: `发送提醒邮件至 ${to}（邮件正文与送达记录入证据链）`, status: 'done' },
-      { label: `AI 外呼 ${call.to}（${call.contact}），通话 ${call.durationSec} 秒`, status: 'done' },
-      { label: `录音 ${call.recordingFile} 自动存档并纳入证据链`, status: 'done' },
-      { label: `D+7（${nextAt}）未回复则提示升级盖章版律师函`, status: 'active' },
-    ];
-    const summary = `已完成「邮件 + AI 外呼」双轨跟进（演示环境为模拟发送与外呼）：\n\n- 提醒邮件已发送至 **${to}**，正文与发送记录已入证据链；\n- AI 外呼已接通 **${call.contact}**（${call.to}），通话 ${call.durationSec} 秒，录音编号 ${call.recordingNo}（${call.recordingFile}）；\n- 通话结果：${call.resultLabel}；\n- 下次跟进日期：**${nextAt}**，届时仍未回复将提示升级盖章版律师函。\n\n本次外呼已扣减额度：${quota.quotaNote(q)}。`;
-    const cards = [
-      stepsCard('双轨跟进执行过程', steps),
-      docCard(callDoc, { summary: 'AI 外呼录音转写文本（含通话时长、录音编号、通话结果）', actions: [{ label: '预览', action: 'preview_doc', docId: callDoc.id }, { label: '下载 Word', action: 'download_doc', docId: callDoc.id }] }),
-      actionsCard('后续动作', [
-        { label: '7 天无回应 · 升级律师函', action: 'collection_escalate', taskId },
-        { label: '定制电话谈判大纲', action: 'negotiation_from_task', taskId },
-        { label: 'AI 线上立案', action: 'filing_from_task', taskId },
-      ]),
-    ];
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'collection_call') {
-    const taskId = body.taskId || '';
-    const facts = taskFacts(user.id, taskId);
-    if (!facts) return { error: '催款任务不存在' };
-    const callKind = body.callKind === 'letter' ? 'letter' : 'reminder';
-    const q = quota.consume(user, 'call');
-    if (!q.ok) return { error: q.error };
-    const call = playbook.simulateCall({ kind: callKind, facts, attitude: body.attitude || '愿意协商' });
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录 · ${call.callId}`, content: callTranscriptDoc(call, facts) });
-    addEvidence(user.id, { taskId, name: `通话录音 ${call.recordingNo}（${call.recordingFile}）`, kind: '通话录音', source: 'AI 外呼系统（演示）', content: call.transcript });
-    const stage = callKind === 'letter' ? 'lawyer_letter_sent' : 'reminder_sent';
-    advanceFlow(taskId, stage, { lastCall: { callId: call.callId, recordingNo: call.recordingNo, recordingFile: call.recordingFile, durationSec: call.durationSec, attitude: call.attitude, result: call.resultLabel } }, stage);
-    const steps = [
-      { label: `外呼 ${call.to}（${call.contact}）`, status: 'done' },
-      { label: `AI 按${callKind === 'letter' ? '律师函送达' : '首轮提醒'}话术沟通，通话 ${call.durationSec} 秒`, status: 'done' },
-      { label: `录音 ${call.recordingFile} 自动存档`, status: 'done' },
-      { label: '转写文本与通话记录写入证据链', status: 'done' },
-    ];
-    const summary = `AI 外呼已完成：已接通 **${call.contact}**（${call.to}），通话 ${call.durationSec} 秒，录音编号 ${call.recordingNo}。\n\n通话结果：${call.resultLabel}。录音与转写文本已写入证据链（含哈希存证）。`;
-    const cards = [
-      stepsCard('AI 外呼执行过程', steps),
-      docCard(doc, { summary: '外呼录音转写文本', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      actionsCard('后续动作', [
-        { label: '7 天无回应 · 升级律师函', action: 'collection_escalate', taskId },
-        { label: '定制电话谈判大纲', action: 'negotiation_from_task', taskId },
-        { label: 'AI 线上立案', action: 'filing_from_task', taskId },
-      ]),
-    ];
-    return push(summary + `\n\n本次外呼已扣减额度：${quota.quotaNote(q)}。`, cards, { taskId });
-  }
-
-  if (kind === 'collection_escalate') {
-    const taskId = body.taskId || '';
-    const facts = taskFacts(user.id, taskId);
-    if (!facts) return { error: '催款任务不存在，请先完成欠款信息确认' };
-    const text = legal.genLawyerLetter(facts, { firm: body.firm || '北京京诚律师事务所', lawyer: body.lawyer || '周明远 律师' });
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '律师函', title: `律师函 · ${facts.debtor}`, content: text });
-    advanceFlow(taskId, 'lawyer_letter_ready', { lawyerDocId: doc.id }, 'lawyer_letter_ready');
-    const summary = `已按阶梯式催款流程升级至**律师函阶段**：根据此前确认的欠款事实（本金 ${legal.fmtMoney(facts.unpaid)} 元${facts.overdueDays ? `，逾期 ${facts.overdueDays} 天` : ''}）生成《律师函》草稿。\n\n下一步请执行电子签章（消耗 1 次盖章律师函额度），再通过邮件 / EMS 送达并留存送达凭证；仍无果的转 AI 线上立案。`;
-    const cards = [
-      docCard(doc, { summary: '律师函草稿（待合作律所审核并电子签章）', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      stepsCard('阶梯式催款进度', collectionSteps('lawyer_letter_ready')),
-      actionsCard('下一步', [
-        { label: '模拟律所电子签章', action: 'doc_seal', docId: doc.id, taskId },
-        { label: '发送律师函', action: 'collection_send', docId: doc.id, to: facts.email || 'legal@debtor-demo.com', taskId },
-        { label: 'AI 外呼告知律师函已送达', action: 'collection_call', taskId, callKind: 'letter' },
-        { label: '转 AI 线上立案', action: 'filing_from_task', taskId },
-      ]),
-      noteCard('合规提示：律师函须由合作律师事务所及执业律师审核署名并加盖律所印章；AI 生成内容仅供参考，不构成正式法律意见。'),
-    ];
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'collection_send') {
-    const doc = db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(body.docId, user.id);
-    if (!doc) return { error: '文书不存在' };
-    const to = body.to || 'legal@debtor-demo.com';
-    db.prepare('UPDATE documents SET sent_to = ?, sent_at = ? WHERE id = ?').run(to, now(), doc.id);
-    addEvidence(user.id, { taskId: body.taskId || doc.task_id, name: `${doc.title} 发送记录`, kind: '送达记录', source: '邮件（演示环境）', content: `${doc.title}\n收件人：${to}\n发送时间：${now()}\n正文哈希：${sha256(doc.content)}` });
-    if (body.taskId) {
-      const stage = doc.doc_type === '律师函' ? 'lawyer_letter_sent' : 'letter_sent';
-      advanceFlow(body.taskId, stage, { sentTo: to, sentAt: now(), sentDocId: doc.id }, stage);
-    }
-    const fresh = db.prepare('SELECT * FROM documents WHERE id = ?').get(doc.id);
-    const text = `《${doc.title}》已发送至 **${to}**（演示环境为模拟发送，生产环境接入企业邮箱/邮件推送服务）。发送记录与文书哈希已写入证据链。\n\n建议 3 个工作日后跟进；如对方仍未付款，可升级为盖章版律师函或发起线上立案。`;
-    const cards = [
-      docCard(fresh, { summary: `已发送至 ${to}`, actions: [{ label: '预览', action: 'preview_doc', docId: fresh.id }, { label: '下载 Word', action: 'download_doc', docId: fresh.id }] }),
-      actionsCard('后续跟进', [
-        { label: 'AI 外呼提醒（模拟）', action: 'collection_call', taskId: body.taskId || '', callKind: doc.doc_type === '律师函' ? 'letter' : 'reminder' },
-        { label: '7 天无回应 · 升级律师函', action: 'collection_escalate', taskId: body.taskId || '' },
-        { label: '电话谈判', action: 'negotiation_from_task', taskId: body.taskId || '' },
-        { label: 'AI 线上立案', action: 'filing_from_task', taskId: body.taskId || '' },
-      ]),
-    ];
-    return push(text, cards, { taskId: body.taskId || '' });
-  }
-
-  if (kind === 'lawyer_letter' || kind === 'lawyer_letter_create') {
-    let facts;
-    let taskId = body.taskId || '';
-    if (kind === 'lawyer_letter_create') {
-      facts = legal.collectionFacts('', [], {
-        creditor: body.creditor, debtor: body.debtor, total: Number(body.amount), paid: 0, dueDate: body.dueDate, account: '中国工商银行北京中关村支行 0200 0012 0920 0000 888',
-      });
-      if (!taskId) taskId = createTask(user.id, conv ? conv.id : null, 'lawyer_letter', `律师函 · ${facts.debtor}`, facts);
-      updateTask(taskId, facts, 'lawyer_letter_ready');
-    } else {
-      const t = db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?').get(taskId, user.id);
-      if (!t) return { error: '任务不存在' };
-      facts = parseJson(t.data, {});
-      if (!facts.unpaid && facts.total) facts.unpaid = Math.max(0, facts.total - (facts.paid || 0));
-      facts.interest = facts.interest || 0;
-    }
-    const text = legal.genLawyerLetter(facts, { firm: body.firm || '北京京诚律师事务所', lawyer: body.lawyer || '周明远 律师' });
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '律师函', title: `律师函 · ${facts.debtor}`, content: text });
-    const summary = `已生成《律师函》（合作律所：${body.firm || '北京京诚律师事务所'}，经办律师：${body.lawyer || '周明远 律师'}）。\n\n请先由律师审核事实与诉求，再执行电子签章。系统仅为辅助起草工具，律师函须由合作律所审核署名并盖章后发出。`;
-    const cards = [
-      docCard(doc, { summary: '律师函草稿（待律所审核盖章）', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      actionsCard('下一步', [
-        { label: '模拟律所电子签章', action: 'doc_seal', docId: doc.id, taskId },
-        { label: '发送律师函', action: 'collection_send', docId: doc.id, to: (facts.email || 'legal@debtor-demo.com'), taskId },
-      ]),
-      noteCard('合规提示：律师函应由合作律师事务所及执业律师审核署名并加盖律所印章；AI 生成内容仅供参考，不构成正式法律意见。'),
-    ];
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'doc_seal') {
-    const doc = db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(body.docId, user.id);
-    if (!doc) return { error: '文书不存在' };
-    if (!doc.sealed) {
-      const q = quota.consume(user, 'seal');
-      if (!q.ok) return { error: q.error };
-    }
-    db.prepare('UPDATE documents SET sealed = 1 WHERE id = ?').run(doc.id);
-    addEvidence(user.id, { taskId: body.taskId || doc.task_id, name: `${doc.title}（盖章版）`, kind: '盖章文书', source: '合作律所电子签章（演示）', content: doc.content });
-    const fresh = db.prepare('SELECT * FROM documents WHERE id = ?').get(doc.id);
-    if (body.taskId) {
-      const stage = fresh.doc_type === '律师函' ? 'lawyer_letter_sent' : 'letter_sent';
-      advanceFlow(body.taskId, stage, { sealedAt: now(), sealedDocId: fresh.id }, stage);
-    }
-    const sealQuota = quota.peek(user, 'seal');
-    const cards = [
-      docCard(fresh, { summary: `已加盖合作律所电子印章（演示） · 盖章律师函额度：${sealQuota.used}/${sealQuota.limit}`, actions: [{ label: '预览', action: 'preview_doc', docId: fresh.id }, { label: '下载盖章版 Word', action: 'download_doc', docId: fresh.id }] }),
-      actionsCard('下一步', [
-        { label: '发送律师函', action: 'collection_send', docId: fresh.id, to: 'legal@debtor-demo.com', taskId: body.taskId || '' },
-        { label: 'AI 外呼告知律师函已送达', action: 'collection_call', taskId: body.taskId || '', callKind: 'letter' },
-        { label: '电话谈判', action: 'negotiation_from_task', taskId: body.taskId || '' },
-        { label: 'AI 线上立案', action: 'filing_from_task', taskId: body.taskId || '' },
-      ]),
-    ];
-    return push(`已完成电子签章（演示环境模拟合作律所签章），盖章版文件已生成并写入证据链。\n\n套餐额度：${quota.quotaNote(sealQuota)}。`, cards, { taskId: body.taskId || '' });
-  }
-
-  if (kind === 'negotiation_from_task') {
-    const taskId = body.taskId || '';
-    const t = getTaskData(user.id, taskId);
-    const d = t ? t.data : {};
-    const resp = buildNegotiationForm(user, conv || { id: '' }, '', {
-      debtor: d.debtor || '', amount: d.unpaid || d.total || 0, dueDate: d.dueDate || '', email: d.email || '',
-      counterpartyName: d.counterpartyName || '', phone: d.phone || '', taskId,
-      attitude: d.attitude || '尚未沟通', goal: d.goal || '', bottomLine: d.bottomLine || '', concession: d.concession || '',
-    });
-    return push(resp.text, resp.cards, { taskId });
-  }
-
-  if (kind === 'negotiation_strategy') {
-    const taskId = body.taskId || '';
-    const prev = getTaskData(user.id, taskId);
-    const base = prev ? prev.data : {};
-    const amountVal = Number(context.amount || 0);
-    const data = {
-      scenario: body.scenario || base.scenario || '货款催收',
-      counterpartyName: String(context.counterpartyName || '').trim(),
-      counterpartyTitle: body.counterpartyTitle || base.counterpartyTitle || '负责人',
-      phone: String(context.phone || '').trim(),
-      amount: amountVal, unpaid: amountVal,
-      total: base.total || amountVal, paid: base.paid || 0,
-      debtor: base.debtor || body.counterpartyName || '',
-      contractNo: base.contractNo || '', dueDate: base.dueDate || '', overdueDays: base.overdueDays || 0,
-      attitude: body.attitude || base.attitude || '尚未沟通',
-      goal: body.goal || base.goal || '7 日内取得明确还款承诺并书面确认',
-      bottomLine: body.bottomLine || base.bottomLine || '不得口头无限期拖延；至少先付 30% 并书面确认余款期限，否则转律师函/诉讼',
-      concession: body.concession || base.concession || '可减免 5% 违约金；可接受分 3 期，但须签署书面还款协议',
-    };
-    const err = playbook.negotiationValidate(data);
-    if (err) return { error: err };
-    const outline = playbook.negotiationOutline(data);
-    let tid = taskId;
-    if (!tid) tid = createTask(user.id, conv ? conv.id : null, 'negotiation', `电话谈判 · ${data.counterpartyName}`, data);
-    const doc = draftDoc({ taskId: tid, convId: conv ? conv.id : null, docType: '谈判大纲', title: `电话谈判大纲 · ${data.counterpartyName}`, content: outline });
-    advanceFlow(tid, 'negotiation_ready', Object.assign({}, data, { outlineDocId: doc.id }), 'negotiation_ready');
-    const summary = `已通过“内容 + 联系方式”双重校验（联系人：**${data.counterpartyName}**，电话：**${data.phone}**），并生成《电话谈判大纲》：\n\n- 身份信息：我方 vs ${data.counterpartyName}（${data.counterpartyTitle}）\n- 事实陈述：尚欠本金 ${legal.fmtMoney(data.unpaid)} 元${data.overdueDays ? `，逾期 ${data.overdueDays} 天` : ''}\n- 法律依据：《民法典》第 509 / 577 / 579 / 626 / 585 条等\n- 沟通诉求：${data.goal}\n- 协商底线：${data.bottomLine}\n\n请确认大纲内容，确认后即可发起 AI 外呼（按大纲结构化参数拨打、全程录音、支持重复拨打策略）。`;
-    const cards = [
-      docCard(doc, { summary: '含身份信息、事实陈述、法律依据、沟通诉求、协商底线与外呼参数', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      actionsCard('确认大纲并外呼', [
-        { label: '确认大纲 · 发起 AI 外呼（1 次）', action: 'negotiation_call', taskId: tid, retry: 1 },
-        { label: '重复拨打策略 · 最多 3 次', action: 'negotiation_call', taskId: tid, retry: 3 },
-        { label: '修改信息重新生成大纲', action: 'negotiation_from_task', taskId: tid },
-        { label: '转 AI 线上立案', action: 'filing_from_task', taskId: tid },
-      ]),
-      noteCard('合规提示：外呼前请确认对方联系方式来源合法；通话开始时由 AI 告知全程录音；禁止在非合理时段高频拨打或向无关第三人透露债务信息。'),
-    ];
-    return push(summary, cards, { taskId: tid });
-  }
-
-  if (kind === 'negotiation_call') {
-    const taskId = body.taskId || '';
-    const t = getTaskData(user.id, taskId);
-    if (!t) return { error: '谈判任务不存在，请先生成谈判大纲' };
-    const data = t.data;
-    const err = playbook.negotiationValidate(data);
-    if (err) return { error: err };
-    const q = quota.consume(user, 'call');
-    if (!q.ok) return { error: q.error };
-    const retry = Math.max(1, Number(body.retry) || 1);
-    const call = playbook.simulateCall({ kind: 'negotiation', data, attitude: body.attitude || data.attitude, retry });
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录（谈判） · ${call.callId}`, content: callTranscriptDoc(call, data) });
-    addEvidence(user.id, { taskId, name: `谈判通话录音 ${call.recordingNo}（${call.recordingFile}）`, kind: '通话录音', source: 'AI 外呼系统（演示）', content: call.transcript });
-    const calls = (Array.isArray(data.calls) ? data.calls : []).concat([{ callId: call.callId, recordingNo: call.recordingNo, recordingFile: call.recordingFile, durationSec: call.durationSec, attitude: call.attitude, result: call.resultLabel, retry, at: call.startedAt }]);
-    advanceFlow(taskId, 'negotiation_called', { calls, lastCall: calls[calls.length - 1], transcript: call.transcript }, 'negotiation_called');
-    const steps = [
-      { label: `读取谈判大纲结构化参数并校验（${data.counterpartyName} / ${data.phone}）`, status: 'done' },
-      { label: `发起 AI 外呼（第 ${retry} 次${retry > 1 ? '，重复拨打策略' : ''}），接通 ${call.contact}`, status: 'done' },
-      { label: `AI 按大纲标准化沟通，通话 ${call.durationSec} 秒`, status: 'done' },
-      { label: `全程录音 ${call.recordingFile}，自动存档并写入证据链`, status: 'done' },
-    ];
-    const summary = `已按《谈判大纲》发起 AI 外呼（第 ${retry} 次）：接通 **${call.contact}**（${call.to}），通话 ${call.durationSec} 秒，录音编号 ${call.recordingNo}（${call.recordingFile}）。\n\n通话结果：${call.resultLabel}。\n\n下一步可对本次通话生成《沟通纪要》并获取后续行动建议（拒绝沟通 → 律师函；达成共识 → 书面协议）。\n\n本次外呼已扣减额度：${quota.quotaNote(q)}。`;
-    const cards = [
-      stepsCard('外呼执行过程', steps),
-      docCard(doc, { summary: '按大纲参数外呼的通话转写文本', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      actionsCard('下一步', [
-        { label: '分析通话 · 生成沟通纪要', action: 'negotiation_analyze', taskId },
-        { label: '再次拨打', action: 'negotiation_call', taskId, retry: Math.min(3, retry + 1) },
-        { label: '生成律师函', action: 'lawyer_letter', taskId },
-        { label: 'AI 线上立案', action: 'filing_from_task', taskId },
-      ]),
-    ];
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'negotiation_analyze') {
-    const taskId = body.taskId || '';
-    const t = getTaskData(user.id, taskId);
-    const transcript = String(body.transcript || (t && t.data.transcript) || '').trim();
-    if (!transcript) return { error: '请填写通话转写文本，或先完成一次 AI 外呼' };
-    const res = legal.analyzeTranscript(transcript);
-    const tid = taskId || createTask(user.id, conv ? conv.id : null, 'negotiation', '电话谈判 · 通话分析', {});
-    const doc = draftDoc({ taskId: tid, convId: conv ? conv.id : null, docType: '通话纪要', title: '通话纪要（谈判沟通）', content: res.minutes });
-    addEvidence(user.id, { taskId: tid, name: '通话录音转写与纪要', kind: '通话记录', source: 'AI 外呼 / 用户上传转写', content: transcript + '\n---\n' + res.minutes });
-    advanceFlow(tid, 'negotiation_done', { transcript, minutes: res.minutes }, 'negotiation_done');
-    const summary = `已完成通话分析并生成《通话纪要》，转写文本与纪要已写入证据链（含哈希存证）。\n\n关键要点：${res.points.join('；')}\n\n后续行动建议：${res.negative ? '对方明确拒绝沟通 → 建议立即生成盖章版律师函并评估线上立案' : res.positive ? '对方表达协商意愿 → 建议生成书面《还款协议》并请对方 24 小时内确认' : '未获明确承诺 → 建议 48 小时后再次外呼并准备律师函'}。`;
-    const buttons = [];
-    if (!res.negative) buttons.push({ label: '达成共识 · 生成书面还款协议', action: 'negotiation_agreement', taskId: tid });
-    buttons.push({ label: '对方拒绝 · 生成律师函', action: 'collection_escalate', taskId: tid });
-    buttons.push({ label: 'AI 线上立案', action: 'filing_from_task', taskId: tid });
-    const cards = [
-      docCard(doc, { summary: '通话摘要、承诺事项、情绪与风险标签、后续行动建议', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      actionsCard('下一步', buttons),
-    ];
-    return push(summary, cards, { taskId: tid });
-  }
-
-  if (kind === 'negotiation_agreement') {
-    const taskId = body.taskId || '';
-    const t = getTaskData(user.id, taskId);
-    if (!t) return { error: '谈判任务不存在' };
-    const d = t.data;
-    const bd = playbook.interestBreakdown(d);
-    const content = playbook.genAgreement(Object.assign({}, d, { unpaid: d.unpaid || d.amount || 0, waiver: bd.waiver, overdueDays: bd.days }));
-    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '还款协议', title: `还款协议 · ${d.debtor || d.counterpartyName || '对方'}`, content });
-    addEvidence(user.id, { taskId, name: '还款协议（电话谈判达成共识）', kind: '协议', source: '电话谈判', content });
-    advanceFlow(taskId, 'agreement', { agreementDocId: doc.id }, 'agreement');
-    const summary = `已根据电话谈判结果生成书面《还款协议》：确认欠款本金 ${legal.fmtMoney(d.unpaid || d.amount || 0)} 元，约定首期与余款支付期限、减免条件（逾期则减免失效）及违约责任。\n\n请将协议发送对方签署；对方签署后本债权即进入按约履行阶段，如任一期逾期可立即主张全部剩余款项并起诉。`;
-    const cards = [
-      docCard(doc, { summary: '达成共识后的书面还款协议（含违约加速到期条款）', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-      actionsCard('下一步', [
-        { label: '发送协议给对方确认', action: 'collection_send', docId: doc.id, to: d.email || 'legal@debtor-demo.com', taskId },
-        { label: '协议逾期 · 生成律师函', action: 'collection_escalate', taskId },
-        { label: 'AI 线上立案', action: 'filing_from_task', taskId },
-      ]),
-    ];
-    return push(summary, cards, { taskId });
-  }
-
-  if (kind === 'filing_create') {
-    const data = {
-      plaintiff: body.plaintiff, defendant: body.defendant, cause: body.cause, amount: Number(body.amount || 0),
-      court: body.court, dueDate: body.dueDate, facts: body.facts,
-    };
-    const q = quota.consume(user, 'complaint');
-    if (!q.ok) return { error: q.error };
-    const interest = data.dueDate ? Math.max(0, Math.round(data.amount * legal.LPR / 365 * Math.max(0, Math.floor((Date.now() - new Date(data.dueDate + 'T00:00:00').getTime()) / 86400000)) * 100) / 100) : 0;
-    data.interest = interest;
-    const complaint = legal.genComplaint(data);
-    const evidenceList = legal.genEvidenceList({ plaintiff: data.plaintiff });
-    let taskId = body.taskId || '';
-    if (!taskId) taskId = createTask(user.id, conv ? conv.id : null, 'filing', `线上立案 · ${data.defendant}`, data);
-    else updateTask(taskId, data, 'filing_materials_ready');
-    const doc1 = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '起诉状', title: '民事起诉状', content: complaint });
-    const doc2 = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '证据目录', title: '证据目录及证据清单', content: evidenceList });
-    const filingId = uid('fil_');
-    db.prepare('INSERT INTO filings (id, user_id, task_id, conv_id, court, cause, plaintiff, defendant, amount, status, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
-      filingId, user.id, taskId, conv ? conv.id : null, data.court, data.cause, data.plaintiff, data.defendant, data.amount, '待确认提交', JSON.stringify(data), now(), now());
-    const checks = [
-      { ok: !!data.plaintiff, text: '原告主体信息已填写' },
-      { ok: !!data.defendant, text: '被告主体信息已填写' },
-      { ok: data.amount > 0, text: `诉讼标的额：${legal.fmtMoney(data.amount)} 元` },
-      { ok: !!data.court, text: `管辖法院：${data.court}` },
-      { ok: true, text: '起诉状、证据目录已生成，签章版 PDF 需上传' },
-    ];
-    const summary = `已完成立案材料生成与预审校验：\n\n${checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.text}`).join('\n')}\n\n请核对起诉状与证据目录（证据目录已列明证明目的、关联性与页码），确认无误后点击“开始 AI 线上立案”。提交前需由您接管登录人民法院在线服务账号。\n\n> 套餐额度：${quota.quotaNote(q)}。`;
-    const cards = [
-      docCard(doc1, { summary: '民事起诉状', actions: [{ label: '预览', action: 'preview_doc', docId: doc1.id }, { label: '下载 Word', action: 'download_doc', docId: doc1.id }] }),
-      docCard(doc2, { summary: '证据目录及证据清单', actions: [{ label: '预览', action: 'preview_doc', docId: doc2.id }, { label: '下载 Word', action: 'download_doc', docId: doc2.id }] }),
-      actionsCard('预审通过，下一步', [
-        { label: '开始 AI 线上立案（模拟提交）', action: 'filing_submit', filingId, taskId },
-      ]),
-      noteCard('合规提示：线上立案须由您本人完成实名认证与法院账号授权登录，验证码/人脸识别由您接管完成；提交前默认需要您确认，系统不会绕过法院安全机制。'),
-    ];
-    return push(summary, cards, { taskId, filingId });
-  }
-
-  if (kind === 'filing_submit') {
-    const filing = db.prepare('SELECT * FROM filings WHERE id = ? AND user_id = ?').get(body.filingId, user.id);
-    if (!filing) return { error: '立案申请不存在' };
-    if (filing.status === '已提交') return { error: '该立案申请已提交，请勿重复提交' };
-    const receipt = `RMFT${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}${String(new Date().getDate()).padStart(2, '0')}${Math.floor(1000 + Math.random() * 9000)}`;
-    db.prepare('UPDATE filings SET status = ?, receipt_no = ?, updated_at = ? WHERE id = ?').run('已提交', receipt, now(), filing.id);
-    const data = parseJson(filing.data, {});
-    const receiptText = [
-      `## 立案申请提交回执`,
-      ``,
-      `- 回执编号：${receipt}`,
-      `- 提交平台：人民法院在线服务（演示环境模拟）`,
-      `- 受理法院：${filing.court}`,
-      `- 案由：${filing.cause}`,
-      `- 原告：${filing.plaintiff}`,
-      `- 被告：${filing.defendant}`,
-      `- 诉讼标的额：${legal.fmtMoney(filing.amount)} 元`,
-      `- 提交时间：${new Date().toLocaleString('zh-CN')}`,
-      `- 当前状态：已提交，等待法院审核（通常 1–3 个工作日）`,
-      ``,
-      `后续请保持手机畅通，查收法院短信或登录人民法院在线服务查看审核结果；如收到补正通知，系统将生成补正任务。`,
-    ].join('\n');
-    const doc = draftDoc({ taskId: filing.task_id, convId: conv ? conv.id : null, docType: '立案回执', title: `立案回执 · ${receipt}`, content: receiptText });
-    addEvidence(user.id, { taskId: filing.task_id, name: '立案提交回执', kind: '立案回执', source: '人民法院在线服务（演示）', content: receiptText });
-    if (filing.task_id) updateTask(filing.task_id, { filingId: filing.id, receiptNo: receipt }, 'filed');
-    const steps = [
-      { label: '生成起诉状、证据目录', status: 'done' },
-      { label: '材料预审校验', status: 'done' },
-      { label: '用户授权并接管登录法院平台', status: 'done' },
-      { label: '自动填写表单并上传材料', status: 'done' },
-      { label: '提交立案申请并获取回执', status: 'done' },
-    ];
-    const summary = `立案申请已提交成功！回执编号：**${receipt}**。\n\n法院将在 1–3 个工作日内审核，审核结果会同步到“案件与文书”。`;
-    const cards = [
-      stepsCard('AI 线上立案执行过程', steps),
-      docCard(doc, { summary: `回执编号 ${receipt}`, actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
-    ];
-    return push(summary, cards, { taskId: filing.task_id || '', filingId: filing.id });
-  }
+  if (workflow.supports(kind)) return workflow.execute(kind, user, body, context);
 
   if (kind === 'contract_review') {
     const text = String(body.contractText || '').trim();
@@ -933,20 +441,14 @@ async function handleAction(kind, user, body, { review, manualReview, context })
     return { message: msg, reviewId: id };
   }
 
-  if (kind === 'filing_from_task') {
-    const t = db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?').get(body.taskId, user.id);
-    const d = t ? parseJson(t.data, {}) : {};
-    const resp = buildFilingForm(user, conv || { id: '' }, '', {
-      plaintiff: d.creditor || '智数科技有限公司', defendant: d.debtor || '', amount: d.unpaid || d.total || 0,
-      dueDate: d.dueDate || '', facts: d.unpaid ? `被告向原告采购货物，尚欠货款 ${legal.fmtMoney(d.unpaid)} 元未付，经原告多次催告仍未履行。` : '', taskId: body.taskId || '',
-    });
-    return push(resp.text, resp.cards, { taskId: body.taskId || '' });
-  }
-
   return { error: '未知动作：' + kind };
 }
 
 /* ---------------- 多 Agent 协作运行时 ---------------- */
+const workflow = require('./workflow')({
+  db, now, uid, sha256, quota, createTask, createDoc, addEvidence, actionMessage,
+  docCard, actionsCard, stepsCard, formCard, collectionSteps, buildFilingForm, buildNegotiationForm, callTranscriptDoc,
+});
 const agents = require('./agents')({
   db, legal, now, uid, parseJson, LLM,
   buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
@@ -956,7 +458,7 @@ const agents = require('./agents')({
 /* ---------------- API v1（吾律式） ---------------- */
 const v1 = require('./v1')({
   db, legal, buildDocx, extractDocxText, now, uid, sha256, parseJson, publicUser,
-  createTask, updateTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
+  createTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
   buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
   buildNegotiationForm, buildLaborForm, buildConsultResponse, UPLOAD_DIR,
   readJson, json, readBody, agents, quota,

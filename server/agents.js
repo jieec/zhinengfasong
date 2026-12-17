@@ -134,6 +134,7 @@ module.exports = function createAgents(deps) {
     lawyer_letter: 'letter', filing: 'filing', negotiation: 'negocollect', labor: 'labor',
   };
   const ACTION_AGENT = {
+    collection_letter: 'collection', workflow_review: 'review', negotiation_terms: 'negotiation',
     collection_confirm: 'collection', collection_remind: 'collection', collection_dispatch: 'collection',
     collection_send: 'collection', collection_call: 'collection', collection_escalate: 'collection',
     lawyer_letter: 'letter', lawyer_letter_create: 'letter', doc_seal: 'letter',
@@ -531,6 +532,7 @@ module.exports = function createAgents(deps) {
       { agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '动作分发', detail: kind, ms: 0, via: 'rule' },
     ];
     const context = actionContext(kind, user, body);
+    if (context.error) return { error: context.error, trace };
     const { manualReview, notice, stops } = rules.checkAction(kind, body.confirmed, context);
     if (notice && !stops.length) reviewStep(trace, '人工复核触发', notice);
     let out;

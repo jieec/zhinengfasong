@@ -160,7 +160,7 @@ function needsReview(amount) {
 }
 
 function checkAction(kind, confirmed, context) {
-  const manualReview = context.manualReview === true || needsReview(context.amount);
+  const manualReview = !context.expertApproved && (context.manualReview === true || needsReview(context.amount));
   const stops = [];
   if (kind === 'negotiation_strategy' || kind === 'negotiation_call') {
     stops.push(...negotiationIssues(context));
@@ -178,7 +178,7 @@ function negotiationIssues(data = {}) {
   const name = String(data.counterpartyName ?? data.counterparty ?? '').normalize('NFKC').replace(/\s/g, '');
   const phone = String(data.phone ?? '').trim();
   const issues = [];
-  if (!/\p{L}/u.test(name) || PLACEHOLDERS.test(name) || /^(对方负责人|对方联系人)|某某|某$|^某(?:先生|女士)|[xX*]{2,}/.test(name)) {
+  if (/经办人|待填写|待核实/.test(name) || !/\p{L}/u.test(name) || PLACEHOLDERS.test(name) || /^(对方负责人|对方联系人)|某某|某$|^某(?:先生|女士)|[xX*]{2,}/.test(name)) {
     issues.push('R-010 请补充联系人真实姓名，不能使用占位称呼');
   }
   if (!/^(?:1[3-9]\d{9}|0[1-9]\d{1,2}-?\d{7,8})$/.test(phone) || /^(\d)\1+$/.test(phone)) {
@@ -329,6 +329,6 @@ function reviewText(draft, baseText, source) {
 }
 
 module.exports = {
-  RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues,
+  yuan, RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues,
   mask, maskPayload, disclosureIssues, safeText, reviewFacts, factDiff, factsMatch, reviewText,
 };
