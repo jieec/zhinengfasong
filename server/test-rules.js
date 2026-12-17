@@ -69,6 +69,10 @@ test('R-008 大额专家生成升级推理档，保留人工复核', async () =>
     enabled: () => true,
     complete: async () => null,
     completeFull: async (messages, options) => {
+      if (tiers.length) {
+        const { corrections } = JSON.parse(messages[1].content);
+        assert.ok(corrections.some(d => d.rule === 'R-005' && d.field === '本金' && d.expected === '金额:500' && d.actual === '金额:999999'));
+      }
       tiers.push(options.tier);
       return { content: disclosed(base) };
     },
@@ -137,7 +141,7 @@ test('无模型 key 仍执行 R-012、R-013 并记录 trace', async () => {
   assert.doesNotMatch(out.text, /13812345678/);
   assert.match(out.text, /内容由 AI 生成/);
 });
-test('R-005 两次失败升级推理档，仍冲突时回退', async () => {
+test('R-005 同字段连续失败，跳过模型质检与推理升级', async () => {
   const tiers = [];
   let generations = 0;
   let reviews = 0;
@@ -157,12 +161,46 @@ test('R-005 两次失败升级推理档，仍冲突时回退', async () => {
     },
   };
   const out = await runtime({ LLM, buildCollectionResponse: () => ({ text: '本金 500 元', cards: [] }) }).runMessage(request);
-  assert.equal(generations, 3);
-  assert.deepEqual(tiers, ['main', 'main', 'reasoning']);
+  assert.equal(generations, 2);
+  assert.deepEqual(tiers, ['main', 'main']);
+  assert.ok(out.trace.some(s => s.action === '停止升级'));
+  assert.ok(out.trace.some(s => s.action.includes('跳过模型质检') && s.detail.includes('R-005')));
   assert.equal(reviews, 0);
   assert.ok(hasTrace(out, 'R-005') && out.text.includes('本金 500 元'));
   assert.doesNotMatch(out.text + out.thinking, /999999|未通过内容/);
 });
+test('R-005 表格、币种、小数和待确认日期，禁止新增衍生费用或日期', () => {
+  const engine = '合同总额：120,000.00 元，已付金额：20,000.00 元，尚欠本金：100,000.00 元，约定付款日期：待确认';
+  const table = '| 合同/发票总额 | ¥120,000 |\n| 已付金额 | 2 万元 |\n| 尚欠金额 | ￥100000.0 |\n| 约定付款日期 | ❓待确认 |';
+  assert.deepEqual(rules.factDiff(table, engine), []);
+  for (const extra of ['利息：20000元', '违约金：0元', '减免金额：300元', '2026年12月19日', '付款日期：明天', '复核阈值50万元']) {
+    assert.ok(!rules.factsMatch(table + '\n' + extra, engine), extra);
+  }
+});
+test('R-018 不同字段失败后推理超时，保留两稿并以模板定稿', async () => {
+  const calls = [];
+  let saved;
+  const db = { exec() {}, prepare: sql => ({ all: () => [], run(...args) {
+    if (sql.includes('INSERT INTO review_drafts')) saved = JSON.parse(args[4]);
+  } }) };
+  const LLM = {
+    enabled: () => true, complete: async () => null,
+    completeFull: async (_, opts) => {
+      calls.push(opts.timeout);
+      if (calls.length === 3) throw new DOMException('timeout', 'TimeoutError');
+      return { content: disclosed(calls.length === 1 ? '本金 901 元，已付 20 元' : '本金 100 元，已付 902 元') };
+    },
+  };
+  const out = await runtime({ LLM, db, buildCollectionResponse: () => ({ text: '本金 100 元，已付 20 元' }) }).runMessage(request);
+  assert.deepEqual(calls, [45000, 45000, 120000]);
+  assert.equal(saved.length, 2);
+  assert.match(saved[1], /902/);
+  assert.ok(out.trace.some(s => s.action.includes('R-018')));
+  assert.equal(out.trace.at(-1).action, '定稿');
+  assert.match(out.text, /本金 100 元，已付 20 元/);
+  assert.doesNotMatch(out.text, /901|902/);
+});
+
 test('模型质检仅收到合规草稿，修订改错金额仍拦截', async () => {
   let generations = 0;
   let reviews = 0;

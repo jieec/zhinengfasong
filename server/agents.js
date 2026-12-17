@@ -28,6 +28,10 @@ module.exports = function createAgents(deps) {
     trace TEXT,
     created_at TEXT
   );
+  CREATE TABLE IF NOT EXISTS review_drafts (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, conv_id TEXT NOT NULL,
+    task_id TEXT, drafts TEXT NOT NULL, created_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS llm_logs (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -305,17 +309,25 @@ module.exports = function createAgents(deps) {
   }
 
   /* ---------- 专家模型调用（生成 / 修订） ---------- */
-  async function expertGenerate(user, agent, input, deepThink, timeout) {
+  async function expertGenerate(user, agent, input, deepThink) {
     if (!LLM || !LLM.enabled()) return null;
     const t0 = Date.now();
     const useReason = deepThink === true;
     const tier = useReason ? 'reasoning' : 'main';
     const sys = agent.system + '\n输出中文 Markdown，保留规则结果和操作步骤。有复核意见时逐条修正后返回完整回复。';
+    const grounding = agent.id === 'collection' ? [
+      'metrics 是唯一允许的金额和日期清单。开头逐行照抄每个字段名和值，格式为“字段名：值”，逐字保留数字、单位和小数位。',
+      '禁止新增金额、日期或自行推算费用。付款日期为待确认时只能写“约定付款日期：待确认”，不得推断日期或输出利息、违约金、减免金额，连零元也不要写。',
+      '规则、阈值和修订意见仅供内部检查，不得复述规则编号、阈值或错误值。不要编造元数据。只输出面向用户的简短方案、待确认项及完整免责声明，限 500 字。',
+    ].join('\n') : '';
     const prompt = JSON.stringify(input);
-    const out = await LLM.completeFull(
-      [{ role: 'system', content: sys }, { role: 'user', content: prompt }],
-      { tier, deepThink, timeout, maxTokens: useReason ? 6144 : 4096 }
-    );
+    let out;
+    try {
+      out = await LLM.completeFull(
+        [{ role: 'system', content: sys + '\n' + grounding }, { role: 'user', content: prompt }],
+        { tier, deepThink, timeout: useReason ? 120000 : 45000, maxTokens: useReason ? 6144 : 4096 }
+      );
+    } catch { out = null; }
     const ok = !!(out && out.content);
     logLlm(user.id, agent.id, tier, Date.now() - t0, ok, !ok);
     if (!ok) return null;
@@ -419,14 +431,17 @@ module.exports = function createAgents(deps) {
       ms: Date.now() - tAgent, via: usedLlm ? 'llm' : 'rule',
     });
 
+    if (generate && !usedLlm) reviewStep(trace, 'R-018 降级', '专家调用失败，使用规则模板');
     const facts = rules.reviewFacts(ruleText, isConsult || intent === 'contract' ? rules.mask(content) : '');
     let approved = null;
     let bestIssues = Infinity;
     let feedback = [];
-    // 初稿 + 一次普通修订 + 一次推理重试。修订和补充质检共享 45 秒预算。
-    const deadline = Date.now() + 45000;
+    // 最多三次生成，各档独立超时。未通过的草稿仅留在本地，不回传到消息或共享 trace。
+    const drafts = [];
+    let previousFields = new Set();
     for (let attempt = 0; attempt < 3; attempt++) {
       const start = Date.now();
+      if (usedLlm) drafts.push(rules.mask(resp.text));
       const clean = checkDraft(trace, resp.text, facts);
       const context = describe({ draft: clean ?? resp.text, facts });
       let issues = clean ? [] : rules.reviewText(resp.text, facts);
@@ -435,9 +450,8 @@ module.exports = function createAgents(deps) {
       let unavailable = false;
       if (clean && usedLlm) {
         const reviewInput = { draft: clean.slice(0, 3500), facts: JSON.stringify(facts).slice(0, 1600) };
-        const remaining = deadline - Date.now();
-        if (remaining > 0) modelContext = describe(reviewInput);
-        const extra = remaining > 0 ? await llmReview(user, reviewInput, Math.min(7000, remaining)) : null;
+        modelContext = describe(reviewInput);
+        const extra = await llmReview(user, reviewInput, 7000);
         unavailable = !extra;
         if (extra) {
           via = 'llm';
@@ -445,6 +459,9 @@ module.exports = function createAgents(deps) {
           if (!extra.pass && !issues.length) issues.push('模型质检未通过');
         }
       }
+      const diffs = clean ? [] : rules.factDiff(resp.text, facts);
+      if (!clean) reviewStep(trace, '确定性拦截，跳过模型质检', issues.join('；'));
+      else if (usedLlm) reviewStep(trace, '确定性检查通过', '已执行模型补充质检');
       const improved = issues.length < bestIssues;
       // 已有异议后，质检超时不得算作问题清零。
       const accept = clean && improved && !issues.length && !(attempt && unavailable);
@@ -458,20 +475,38 @@ module.exports = function createAgents(deps) {
         bestIssues = issues.length;
         feedback = issues.map(x => rules.mask(x).slice(0, 160)).slice(0, 3);
       }
-      const remaining = deadline - Date.now();
-      if (!usedLlm || !LLM?.enabled() || attempt === 2 || remaining <= 0 || unavailable) break;
+      if (!usedLlm || !LLM?.enabled() || attempt === 2 || unavailable) break;
+      const repeated = diffs.find(d => previousFields.has(d.rule + ':' + d.field));
+      if (repeated) {
+        reviewStep(trace, '停止升级', repeated.rule + ' 同一字段连续失败：' + repeated.field + '，改用规则模板');
+        break;
+      }
+      previousFields = new Set(diffs.map(d => d.rule + ':' + d.field));
       const revisionInput = { ...input, issues: feedback };
+      if (diffs.length) revisionInput.corrections = diffs.slice(0, 8).map(d => ({
+        ...d, expected: d.expected.slice(0, 120), actual: rules.mask(d.actual).slice(0, 120),
+      }));
       const t = Date.now();
-      const revision = await expertGenerate(user, agent, revisionInput, attempt === 1 ? true : deepThink, Math.min(remaining, attempt ? 25000 : 15000));
+      const revision = await expertGenerate(user, agent, revisionInput, attempt === 1 ? true : deepThink);
       trace.push({ ...expert, action: attempt ? '推理档重试' : '专家修订', detail: revision ? '待重新复核' : '调用失败',
         context: describe(revisionInput), ms: Date.now() - t, via: revision ? 'llm' : 'rule' });
-      if (!revision) break;
+      if (!revision) {
+        reviewStep(trace, 'R-018 降级', '模型超时或调用失败，回退规则模板');
+        break;
+      }
       resp.text = revision.text;
       thinking = revision.reasoning || '';
     }
     if (!approved) {
       thinking = '';
       approved = rules.safeText(ruleText);
+      if (drafts.length) {
+        try {
+          db.prepare('INSERT INTO review_drafts (id,user_id,conv_id,task_id,drafts,created_at) VALUES (?,?,?,?,?,?)')
+            .run(uid('draft_'), user.id, conv.id, resp.taskId || null, JSON.stringify(drafts), now());
+          reviewStep(trace, '保留草稿', '本地保存 ' + drafts.length + ' 份脱敏草稿');
+        } catch { reviewStep(trace, '草稿保存失败', '继续返回规则模板'); }
+      }
       reviewStep(trace, '退回规则模板', '生成稿未通过复核，已使用规则模板');
       trace.at(-1).context = describe({ ruleResult: ruleText });
     }

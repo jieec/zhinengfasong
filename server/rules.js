@@ -134,7 +134,7 @@ const aliases = { negocollect: 'negotiation-info', letter: 'lawyer-letter', lawy
 function promptFor(agent) {
   const id = aliases[agent] || agent;
   const lines = RULES.filter(r => r.agents.includes('*') || r.agents.includes(id))
-    .map(r => r.id + '（' + r.trigger + '）：' + r.constraint);
+    .map(r => r.id + '（' + (r.id === 'R-008' ? '引擎标记大额时' : r.trigger) + '）：' + r.constraint);
   return ['适用规则（硬约束）', ...lines].join('\n');
 }
 
@@ -238,31 +238,40 @@ const FIELDS = [
   ['总额', /(?:总(?:金)?额|总价)$/],
   ['已付', /(?:已付(?:款|金额)?|已支付|已偿还)$/],
   ['本金', /(?:尚欠(?:金额|本金)?|本金|未付(?:金额)?|欠款(?:金额)?)$/],
-  ['利息', /利息$/], ['违约金', /违约金$/], ['合计', /合计(?:应付款项)?$/],
+  ['利息', /(?:利息|罚息)(?:金额)?$/], ['违约金', /(?:违约金|滞纳金)(?:金额)?$/], ['减免', /减免(?:金额)?$/], ['合计', /合计(?:应付(?:款项)?)?$/],
   ['到期', /(?:约定付款日期?|到期日期?|截止日期?)$/], ['签订', /(?:签订日期?|签约日期?)$/],
 ];
 function facts(text) {
-  const input = String(text ?? '').normalize('NFKC').replace(/[*_]/g, '');
+  const input = String(text ?? '').normalize('NFKC').replace(/[*_`]/g, '').replace(/[|｜]/g, ' ');
   const values = new Set();
   const fields = new Map();
   function record(match, value) {
     values.add(value);
     const prefix = input.slice(Math.max(0, match.index - 48), match.index)
-      .replace(/(?:\([^()]*\))?[\s:为约是人民币￥¥]*$/, '').split(/[,;。\n、]/).pop();
+      .replace(/(?:\([^()]*\))?[\s:为约是人民币￥¥]*$/, '').trimEnd().split(/[,;。\n、]/).pop();
     const field = FIELDS.find(([, re]) => re.test(prefix))?.[0];
     if (field) {
       if (!fields.has(field)) fields.set(field, new Set());
       fields.get(field).add(value);
     }
   }
+  if (/付款日期?\s*[:：]?\s*❓?\s*(?:尚)?待确认/.test(input)) {
+    fields.set('到期', new Set(['日期:待确认']));
+  }
   for (const m of input.matchAll(/(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})日?(?!\d)/g)) {
     record(m, '日期:' + [m[1], +m[2], +m[3]].join('-'));
+  }
+  for (const m of input.matchAll(/(?<![\d年])(\d{1,2})月(\d{1,2})[日号]/g)) {
+    record(m, '日期:' + [+m[1], +m[2]].join('-'));
+  }
+  if (/(?:付款日|到期日)期?\s*[:：]?\s*(?:今天|明天|后天|下周|本周|下月)/.test(input)) {
+    values.add('日期:推测日期');
   }
   // 只消费数值和单位，保留数值前的字段名用于检查“本金/已付”等对调。
   for (const m of input.matchAll(/(?<![\d.])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*(亿元?|万元?|元|块钱?))?/g)) {
     if (!m[2] && /^\s*%/.test(input.slice(m.index + m[0].length))) continue;
     const label = input.slice(Math.max(0, m.index - 16), m.index);
-    if (!m[2] && !/(?:人民币|¥|金额|本金|利息|违约金|总额|已付|尚欠|合计|标的额)[:\s为约]*$/.test(label)) continue;
+    if (!m[2] && !/(?:人民币|¥|金额|本金|利息|罚息|违约金|滞纳金|减免|总额|已付|尚欠|合计|标的额)[:\s为约]*$/.test(label)) continue;
     record(m, '金额:' + yuan(m[1], m[2] || ''));
   }
   return { values, fields };
@@ -278,27 +287,48 @@ function reviewFacts(baseText, source = '') {
   };
 }
 
-function factsMatch(draft, baseText, source = '') {
+function factDiff(draft, baseText, source = '') {
   const base = typeof baseText === 'string' ? reviewFacts(baseText, source) : baseText;
   const actual = facts(draft);
   const allowed = new Set([...base.required, ...base.allowed]);
-  for (const value of base.required) if (!actual.values.has(value)) return false;
-  for (const value of actual.values) if (!allowed.has(value)) return false;
-  for (const [field, expected] of Object.entries(base.fields)) {
-    const values = actual.fields.get(field);
-    if (!values || values.size !== expected.length || expected.some(v => !values.has(v))) return false;
+  const diffs = [];
+  const compared = new Set();
+  function compare(field, expected, found) {
+    const values = [...found];
+    if (values.length === expected.length && expected.every(v => found.has(v))) return;
+    for (const v of [...expected, ...values]) compared.add(v);
+    diffs.push({ rule: 'R-005', field, expected: expected.join('、') || '未提供，禁止新增', actual: values.join('、') || '缺失' });
   }
-  return true;
+  for (const [field, expected] of Object.entries(base.fields)) {
+    compare(field, expected, actual.fields.get(field) || new Set());
+  }
+  // 衍生费用必须有同名计算结果，不能借用本金等其他字段的合法值。
+  for (const field of ['利息', '违约金', '减免']) {
+    if (!base.fields[field] && actual.fields.has(field)) compare(field, [], actual.fields.get(field));
+  }
+  for (const v of base.required) {
+    if (!actual.values.has(v) && !compared.has(v)) compare(v.split(':')[0], [v], new Set());
+  }
+  for (const v of actual.values) {
+    if (!allowed.has(v) && !compared.has(v)) compare('新增' + v.split(':')[0], [], new Set([v]));
+  }
+  return diffs;
+}
+
+function factsMatch(draft, baseText, source = '') {
+  return factDiff(draft, baseText, source).length === 0;
 }
 
 function reviewText(draft, baseText, source) {
   const issues = disclosureIssues(draft);
   if (mask(draft) !== draft) issues.push('R-013 存在未脱敏的个人信息');
-  if (!factsMatch(draft, baseText, source)) issues.push('R-005 金额或日期与核算结果不一致');
+  for (const diff of factDiff(draft, baseText, source)) {
+    issues.push(diff.rule + ' ' + diff.field + '：引擎=' + diff.expected + '，模型=' + diff.actual);
+  }
   return issues;
 }
 
 module.exports = {
   RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues,
-  mask, maskPayload, disclosureIssues, safeText, reviewFacts, factsMatch, reviewText,
+  mask, maskPayload, disclosureIssues, safeText, reviewFacts, factDiff, factsMatch, reviewText,
 };

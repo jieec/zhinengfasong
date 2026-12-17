@@ -215,7 +215,8 @@ function buildCollectionResponse(user, conv, content, files, options) {
     '### 逾期利息 / 违约金计算明细',
     ...(bd.days ? playbook.breakdownLines(bd) : ['- 尚未逾期或未填写约定付款日期，暂未计算利息与违约金（填写日期后自动核算）。']),
     '',
-    `建议采用阶梯式催款：先以「首轮友好提醒（邮件 + AI 外呼双轨）」沟通，本周内结清可享违约金 5% 减免（约 ${legal.fmtMoney(bd.waiver)} 元）；7 天无回应或明确拒绝的，升级盖章版律师函；仍无果则转 AI 线上立案。`,
+    bd.days ? `建议采用阶梯式催款：先以「首轮友好提醒（邮件 + AI 外呼双轨）」沟通，本周内结清可享违约金 5% 减免，减免金额：${legal.fmtMoney(bd.waiver)} 元；7 天无回应或明确拒绝的，升级盖章版律师函；仍无果则转 AI 线上立案。`
+      : '建议先核对付款日期和主体，再经人工确认发出友好提醒。暂不计算利息、违约金及减免金额。',
   ].join('\n');
   const cards = [
     formCard('form_collection', '确认欠款信息', '请逐项核对欠款方全称、金额、约定付款日期与收款账户，确认后系统将核算利息/违约金并生成催款函与阶梯式催款路径。', fields, '确认信息并生成催款函', 'collection_confirm', { taskId, convId: conv.id }),
@@ -223,9 +224,16 @@ function buildCollectionResponse(user, conv, content, files, options) {
   ];
   const manualReview = rules.needsReview(facts.unpaid);
   if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
-  const { total, paid, unpaid, interest, penalty, totalDue, overdueDays } = facts;
-  return { intent: 'collection', text, cards, taskId, manualReview,
-    metrics: { total, paid, unpaid, interest, penalty, totalDue, overdueDays } };
+  const amount = n => legal.fmtMoney(n) + ' 元';
+  const metrics = {
+    '合同总额': amount(facts.total), '已付金额': amount(facts.paid), '尚欠本金': amount(facts.unpaid),
+    '约定付款日期': facts.dueDate || '待确认',
+  };
+  if (bd.days) Object.assign(metrics, {
+    '逾期利息': amount(bd.interest), '违约金': amount(bd.penalty),
+    '合计应付款项': amount(bd.totalDue), '减免金额': amount(bd.waiver),
+  });
+  return { intent: 'collection', text, cards, taskId, manualReview, metrics };
 }
 
 function buildContractResponse(user, conv, content, files, options) {
