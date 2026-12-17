@@ -1,4 +1,5 @@
 'use strict';
+const rules = require('./rules');
 
 const LPR = 0.031; // 示例年化利率，实际应按最新一年期 LPR 配置
 const CN_DIGITS = ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'];
@@ -48,8 +49,8 @@ function parseAmountToken(num, unit) {
   if (!isFinite(v)) return null;
   return unit === '万' ? Math.round(v * 10000 * 100) / 100 : v;
 }
-function parseAmounts(text) {
-  const t = String(text || '').replace(/(\d),(\d{3})/g, '$1$2');
+function parseAmounts(text, { labelled = false } = {}) {
+  const t = String(text || '').normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?!\d))/g, '').replace(/\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?/g, '');
   const UNIT = '(\\d+(?:\\.\\d+)?)\\s*(万|元|块)?';
   const find = (re) => {
     const m = t.match(re);
@@ -58,6 +59,17 @@ function parseAmounts(text) {
   let total = find(new RegExp('(?:发票|合同|总金额|总额|标的额|货款总额|欠款总额|总价|价款)[^\\d]{0,8}' + UNIT));
   let paid = find(new RegExp('(?:已付|已支付|已还|已结|已付款|已偿还|付了|支付了)[^\\d]{0,6}' + UNIT));
   let unpaid = find(new RegExp('(?:尚欠|还欠|拖欠|欠款|未付|未还|剩余|尾款)[^\\d]{0,8}' + UNIT));
+  if (labelled) {
+    // 多个字段相邻时不跨过其他标签取值，也不把日期、合同编号或电话号码当作金额。
+    const read = label => find(new RegExp('(?:' + label + ')(?:金额|款项|本金|货款|款)?\\s*[:为是共计约]*\\s*(?:人民币|¥)?\\s*' + UNIT));
+    total = read('发票总额|合同总额|合同金额|总金额|总额|标的额|货款总额|总价|价款|应付总额|合同|发票');
+    paid = read('已付|已支付|已还|已结|已付款|已偿还|付了|支付了');
+    unpaid = read('尚欠|还欠|拖欠|欠款|未付|未还|剩余|尾款');
+    if (paid == null && total != null && unpaid != null && total >= unpaid) paid = Math.round((total - unpaid) * 100) / 100;
+    if (total == null && paid != null && unpaid != null) total = Math.round((paid + unpaid) * 100) / 100;
+    if (unpaid == null && total != null && paid != null && total >= paid) unpaid = Math.round((total - paid) * 100) / 100;
+    return { total: total ?? '', paid: paid ?? '', unpaid: unpaid ?? '' };
+  }
   if (total == null && paid == null && unpaid == null) {
     // fallback: first two amounts
     const all = [...t.matchAll(/(\d+(?:\.\d+)?)\s*(万|元)/g)].map((m) => parseAmountToken(m[1], m[2]));
@@ -79,13 +91,23 @@ function extractDebtor(text) {
   m = t.match(/([\u4e00-\u9fa5A-Za-z0-9（）()]{2,30}?(?:有限公司|有限责任公司|股份有限公司))/);
   return m ? m[1] : '';
 }
+function validDate(s) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s)) &&
+    new Date(s).toISOString().slice(0, 10) === s;
+}
 function extractDueDate(text) {
-  const t = String(text || '');
-  const m = t.match(/(\d{4})\s*[年\-\/.]\s*(\d{1,2})\s*[月\-\/.]\s*(\d{1,2})\s*日?/);
-  if (m) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
-  const m2 = t.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
-  if (m2) return `${new Date().getFullYear()}-${pad2(m2[1])}-${pad2(m2[2])}`;
-  return '';
+  const dates = new Set();
+  const source = String(text || '').normalize('NFKC');
+  for (const m of source.matchAll(/(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})日?/g)) {
+    const before = source.slice(Math.max(0, m.index - 24), m.index);
+    if (/(?:签约|签署|签订|订立)(?:日期|时间|日)?[\s:为在于]*$/.test(before)) continue;
+    const after = source.slice(m.index + m[0].length, m.index + m[0].length + 14);
+    if (!/(?:付款|支付|还款|结清|应付|到期|清偿)(?:的)?(?:截止|时间|期限|日期|日|到期|款项)*[\s:为在于至前]*$/.test(before) &&
+        !/^\s*(?:之前|前|当天|到期|应于|应当|应)?\s*(?:付款|支付|还款|结清|清偿)/.test(after)) continue;
+    const date = [m[1], pad2(m[2]), pad2(m[3])].join('-');
+    if (validDate(date)) dates.add(date);
+  }
+  return dates.size === 1 ? [...dates][0] : '';
 }
 
 function detectIntent(text, files = []) {
@@ -106,18 +128,24 @@ function collectionFacts(text, files = [], overrides = {}) {
   const a = parseAmounts(text);
   const today = new Date();
   const facts = {
-    creditor: overrides.creditor || '智数科技有限公司',
+    creditor: overrides.creditor || '',
     debtor: overrides.debtor || extractDebtor(text) || '欠款方（待确认）',
     total: overrides.total != null ? Number(overrides.total) : a.total,
     paid: overrides.paid != null ? Number(overrides.paid) : a.paid,
     unpaid: 0,
     dueDate: overrides.dueDate || extractDueDate(text) || '',
-    account: overrides.account || '中国工商银行北京中关村支行 0200 0012 0920 0000 888',
-    email: overrides.email || 'legal@debtor-demo.com',
-    contractNo: overrides.contractNo || `HT-${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}01`,
+    account: overrides.account || '',
+    email: overrides.email || '',
+    contractNo: overrides.contractNo || '',
     files: files.map((f) => f.name),
   };
-  if (overrides.unpaid != null) facts.unpaid = Number(overrides.unpaid);
+  if (overrides.unpaid != null) {
+    facts.unpaid = Number(overrides.unpaid);
+    if (overrides.total != null && overrides.paid != null &&
+        Math.round(facts.total * 100) - Math.round(facts.paid * 100) !== Math.round(facts.unpaid * 100)) {
+      throw Error('R-005 尚欠金额与总额、已付不一致');
+    }
+  }
   else if (overrides.total != null && overrides.paid != null) facts.unpaid = Math.max(0, Math.round((facts.total - facts.paid) * 100) / 100);
   else facts.unpaid = a.unpaid;
   if (!facts.total) facts.total = Math.round((facts.unpaid + facts.paid) * 100) / 100;
@@ -137,7 +165,7 @@ function collectionSummary(facts) {
   const lines = [];
   lines.push(`已从您提供的材料中提取并核算欠款事实：`);
   lines.push('');
-  lines.push(`- 债权人：${facts.creditor}`);
+  lines.push(`- 债权人：${facts.creditor || '待确认'}`);
   lines.push(`- 债务人：${facts.debtor}`);
   lines.push(`- 合同/发票总额：${fmtMoney(facts.total)} 元`);
   lines.push(`- 已付金额：${fmtMoney(facts.paid)} 元`);
@@ -154,12 +182,11 @@ function collectionSummary(facts) {
   }
   if (facts.files && facts.files.length) lines.push(`- 已关联材料：${facts.files.join('、')}`);
   lines.push('');
-  lines.push(`请核对下方信息卡片，确认无误后我将为您生成催款函，并支持邮件发送、盖章版律师函、电话谈判与线上立案。`);
+  lines.push(`请核对下方信息卡片，确认无误后先准备首轮提醒，再按阶段确认后续操作。`);
   return lines.join('\n');
 }
 
 function genCollectionLetter(f, opts = {}) {
-  const today = new Date();
   return [
     `## 催 款 函`,
     ``,
@@ -167,15 +194,15 @@ function genCollectionLetter(f, opts = {}) {
     ``,
     `　　关于贵司拖欠我司货款事宜，现函告如下：`,
     ``,
-    `　　一、根据双方签订的《购销合同》（合同编号：${f.contractNo}）及我司开具的发票、送货单、对账单等材料，贵司应向我司支付货款共计人民币 ${fmtMoney(f.total)} 元（${toChineseAmount(f.total)}）。截至本函发出之日，贵司已支付人民币 ${fmtMoney(f.paid)} 元，尚欠人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）未付。`,
+    `　　一、根据双方签订的《购销合同》${f.contractNo ? '（合同编号：' + f.contractNo + '）' : ''}及我司开具的发票、送货单、对账单等材料，贵司应向我司支付货款共计人民币 ${fmtMoney(f.total)} 元（${toChineseAmount(f.total)}）。截至本函发出之日，贵司已支付人民币 ${fmtMoney(f.paid)} 元，尚欠人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）未付。`,
     ``,
-    `　　二、按照合同约定，贵司应于 ${f.dueDate || '约定期限内'} 前付清全部款项。${f.overdueDays > 0 ? `截至目前，贵司已逾期 ${f.overdueDays} 天，已构成违约。` : '现付款期限已届满/临近，请及时履行付款义务。'}`,
+    f.dueDate ? `　　二、按照合同约定，贵司应于 ${f.dueDate || '约定期限内'} 前付清全部款项。${f.overdueDays > 0 ? `截至目前，贵司已逾期 ${f.overdueDays} 天，已构成违约。` : '请按期履行付款义务。'}` : '　　二、付款日期待确认。',
     ``,
-    `　　三、请贵司于收到本函之日起 7 日内，将上述欠款及逾期利息（暂计至本函发出之日为人民币 ${fmtMoney(f.interest)} 元${f.penalty ? `，违约金暂计人民币 ${fmtMoney(f.penalty)} 元` : ''}，此后按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止）支付至以下账户：`,
+    !f.dueDate || !f.overdueDays ? '　　三、请核对本金并支付至以下账户：' : `　　三、请贵司于收到本函之日起 7 日内，将上述欠款及逾期利息（暂计至本函发出之日为人民币 ${fmtMoney(f.interest)} 元${f.penalty ? `，违约金暂计人民币 ${fmtMoney(f.penalty)} 元` : ''}，此后按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止）支付至以下账户：`,
     ``,
     `　　户名：${f.creditor}`,
     `　　开户行：${f.account}`,
-    `　　备注：请注明合同编号 ${f.contractNo} 及“货款”`,
+    `　　备注：请注明 ${f.contractNo || ''}“货款”`,
     ``,
     `　　四、如贵司逾期仍不履行付款义务，我司将依法采取包括但不限于委托律师发送律师函、申请财产保全、向人民法院提起诉讼、申请强制执行等法律措施，由此产生的诉讼费、保全费、保全保险费、律师费、差旅费等实现债权的费用将由贵司承担。`,
     ``,
@@ -189,7 +216,7 @@ function genCollectionLetter(f, opts = {}) {
     ``,
     `---`,
     `附：证据材料清单`,
-    `1. 《购销合同》（合同编号：${f.contractNo}）；`,
+    `1. 《购销合同》${f.contractNo ? '（合同编号：' + f.contractNo + '）' : ''}；`,
     `2. 增值税发票；`,
     `3. 送货单/签收单；`,
     `4. 银行转账流水；`,
@@ -200,26 +227,26 @@ function genCollectionLetter(f, opts = {}) {
 }
 
 function genLawyerLetter(f, opts = {}) {
-  const firm = opts.firm || '北京京诚律师事务所';
-  const lawyer = opts.lawyer || '周明远 律师';
-  const license = opts.license || '11101201510234567';
+  const firm = opts.firm || '律所待审核';
+  const lawyer = opts.lawyer || '承办律师待审核';
+  const license = opts.license || '待核验';
   return [
     `## 律 师 函`,
     ``,
-    `编号：京诚律函字〔${new Date().getFullYear()}〕第 ${String(Math.floor(Math.random() * 900) + 100)} 号`,
+    `编号：律函字〔${new Date().getFullYear()}〕第 ${String(Math.floor(Math.random() * 900) + 100)} 号`,
     ``,
     `${f.debtor}：`,
     ``,
     `　　${firm}接受${f.creditor}（以下简称“委托人”）的委托，指派${lawyer}（执业证号：${license}）就贵司拖欠委托人货款一事，根据《中华人民共和国民法典》《中华人民共和国民事诉讼法》及相关法律规定，特向贵司致函如下：`,
     ``,
     `　　一、基本事实`,
-    `　　委托人与贵司于合作期间签订《购销合同》（编号：${f.contractNo}），约定由委托人向贵司供应货物，贵司应按期支付货款。委托人已按约履行全部供货义务，并开具相应发票、交付送货单及对账单。经双方对账确认，贵司尚欠委托人货款人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）。`,
+    `　　委托人与贵司于合作期间签订《购销合同》${f.contractNo ? '（编号：' + f.contractNo + '）' : ''}，约定由委托人向贵司供应货物，贵司应按期支付货款。委托人已按约履行全部供货义务，并开具相应发票、交付送货单及对账单。经双方对账确认，贵司尚欠委托人货款人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）。`,
     ``,
     `　　二、法律分析`,
     `　　根据《中华人民共和国民法典》第五百零九条、第五百七十七条、第五百七十九条及第六百二十六条之规定，当事人应当按照约定全面履行自己的义务；一方未支付价款、报酬、租金、利息，或者不履行其他金钱债务的，对方可以请求其支付。贵司无正当理由拖欠货款的行为已构成违约，依法应承担继续履行、赔偿损失等违约责任。`,
     ``,
     `　　三、函告事项`,
-    `　　1. 请贵司于收到本函之日起 7 日内，向委托人支付所欠货款人民币 ${fmtMoney(f.unpaid)} 元及逾期付款利息（暂计人民币 ${fmtMoney(f.interest)} 元，此后按一年期 LPR 计算至实际清偿之日止）；`,
+    !f.dueDate || !f.overdueDays ? `　　1. 请核对本金人民币 ${fmtMoney(f.unpaid)} 元，付款日期：${f.dueDate || '待确认'}。` : `　　1. 请贵司于收到本函之日起 7 日内，向委托人支付所欠货款人民币 ${fmtMoney(f.unpaid)} 元及逾期付款利息（暂计人民币 ${fmtMoney(f.interest)} 元，此后按一年期 LPR 计算至实际清偿之日止）；`,
     `　　2. 付款账户：户名 ${f.creditor}，开户行 ${f.account}；`,
     `　　3. 如贵司逾期仍不履行，本所将根据委托人授权，依法向人民法院提起诉讼并申请财产保全，届时贵司除应支付上述款项外，还需承担诉讼费、保全费、保全保险费、律师费、差旅费等全部实现债权的费用，并可能因未履行生效判决被纳入失信被执行人名单、限制高消费，对贵司经营及信用造成不利影响。`,
     ``,
@@ -231,7 +258,7 @@ function genLawyerLetter(f, opts = {}) {
     `此致`,
     `${firm}（盖章）`,
     `经办律师：${lawyer}`,
-    `联系电话：400-685-8550`,
+    `联系电话：${opts.phone || '待核验'}`,
     `年    月    日`,
     ``,
     `（本律师函由 AI 辅助起草，须经合作律师事务所及执业律师审核、署名并加盖律所印章后发出。）`,
@@ -253,7 +280,7 @@ function genComplaint(data) {
     ``,
     `诉讼请求：`,
     `1. 判令被告向原告支付${data.claimSubject || '货款'}人民币 ${fmtMoney(amount)} 元（${toChineseAmount(amount)}）；`,
-    `2. 判令被告向原告支付逾期付款利息（以 ${fmtMoney(amount)} 元为基数，自 ${data.dueDate || '应付款之日'} 起，按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止，暂计至起诉之日为人民币 ${fmtMoney(data.interest || 0)} 元）；`,
+    data.dueDate ? `2. 判令被告向原告支付逾期付款利息（以 ${fmtMoney(amount)} 元为基数，自 ${data.dueDate || '应付款之日'} 起，按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止，暂计至起诉之日为人民币 ${fmtMoney(data.interest || 0)} 元）；` : '2. 应付款日期待确认，暂不主张具体逾期费用。',
     `3. 判令被告承担本案诉讼费、保全费、保全保险费及原告为实现债权支出的律师费；`,
     `4. 本案诉讼费用由被告承担。`,
     ``,
@@ -526,15 +553,30 @@ function negotiationStrategy(d = {}) {
 
 function analyzeTranscript(text) {
   const t = String(text || '');
-  const amountMatches = [...t.matchAll(/(\d+(?:\.\d+)?)\s*(万|元)/g)].map((m) => ({ text: m[0], value: parseAmountToken(m[1], m[2]) }));
-  const dateMatches = [...t.matchAll(/(\d{1,2})\s*月\s*(\d{1,2})\s*日|(下周[一二三四五六日天])|(本周[一二三四五六日天])|(明天|后天|月底|月底前|下周一)/g)].map((m) => m[0]);
-  const positive = /(可以|同意|没问题|会还|安排|承诺|先付|分期|月底前|下周)/.test(t);
-  const negative = /(没钱|不还|拒绝|不同意|爱咋咋地|随便|起诉吧|不认可)/.test(t);
-  const dispute = /(质量|退货|对账|金额不对|发票|没收到货|有异议)/.test(t);
+  const replies = t.split(/\r?\n/).map(line =>
+    line.match(/^\s*(?:【[^】]+】|\[[^\]]+\])?\s*(?:对方|债务人|被叫)(?:（[^）]*）|\([^)]*\))?\s*[:：]\s*(.+)$/)?.[1]
+  ).filter(Boolean);
+  const other = replies.join('\n');
+  const negative = /没钱|不还|拒绝|不同意|不接受|不承诺|起诉吧|不认可|无法|不能|不保证|不愿/.test(other);
+  const dispute = /质量|退货|金额不对|没收到货|有异议/.test(other.replace(/没有异议/g, ''));
+  const commitments = replies.filter(line =>
+    !/[？?]|如果|考虑|争取|尽量|可能|再说|再商量|汇报|看情况|不确定|收到|建议|要求|你们|贵司|贵方|未承诺|没有承诺|未同意|并非|不打算|不确认|不代表/.test(line) &&
+    /(?:^|[，,。；;：:\s])(?:我方|我司|我们|我|本公司)?(?:明确)?(?:同意|承诺|保证|确认|答应|一定会|将于|会在|会|愿意)(?!协商|商量).{0,32}(?:还款|付清|偿还|支付|结清|先付|归还|还清|还给|付(?:款|钱)|还(?:钱|\d))(?!方案|计划|建议|请求|意向|事宜)/.test(line));
+  const positive = !negative && !dispute && commitments.length > 0;
+  const agreed = positive ? commitments.join('\n').normalize('NFKC') : '';
+  const amountMatches = [...agreed.matchAll(/(¥\s*)?(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万元?|亿元?|元)?/g)]
+    .filter(m => m[1] || m[3])
+    .map(m => ({ text: m[0], value: Number(rules.yuan(m[2], m[3] || '元')), index: m.index }));
+  const dateMatches = [...agreed.matchAll(/(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?/g)]
+    .map(m => [m[1], pad2(m[2]), pad2(m[3])].join('-')).filter(validDate);
+  const consensus = { explicit: positive, commitments: positive ? commitments : [],
+    amounts: amountMatches.map(m => m.value), dates: dateMatches,
+    firstPay: amountMatches.find(m => /(?:首期|首笔|先付|先支付)[^，。；]{0,10}$/.test(agreed.slice(0, m.index)))?.value,
+    firstPercent: agreed.match(/(?:首期|首笔|先付|先支付)[^，。；\d]{0,10}(\d+(?:\.\d+)?)\s*%/)?.[1] };
   const promises = [];
   if (dateMatches.length) promises.push(`对方提及时间：${[...new Set(dateMatches)].join('、')}`);
   if (amountMatches.length) promises.push(`对方提及金额：${[...new Set(amountMatches.map(a => a.text))].join('、')}`);
-  if (positive) promises.push('对方表达出还款/协商意愿，建议 24 小时内发送书面还款计划确认。');
+  if (positive) promises.push('对方已明确承诺还款，请另行核对具体金额与日期。');
   if (negative) promises.push('对方存在明显拒绝或对抗表述，建议尽快升级律师函/诉讼并固定证据。');
   if (dispute) promises.push('对方提出质量/对账异议，建议核对合同与验收记录，必要时另行协商或鉴定。');
   if (!promises.length) promises.push('未识别到明确承诺或金额日期，建议人工复核录音并补充沟通。');
@@ -546,7 +588,7 @@ function analyzeTranscript(text) {
     `- 转写字数：约 ${t.length} 字`,
     ``,
     `### 一、沟通摘要`,
-    t ? `双方就欠款/争议事项进行了沟通。对方主要表述包括：${t.slice(0, 120)}${t.length > 120 ? '……' : ''}` : '未提供有效转写内容。',
+    other ? `对方主要表述：${other.slice(0, 200)}` : '未提供有效转写内容。',
     ``,
     `### 二、关键要点`,
     ...promises.map((p, i) => `${i + 1}. ${p}`),
@@ -557,11 +599,11 @@ function analyzeTranscript(text) {
     `- 风险等级：${negative ? '高' : dispute ? '中' : '低'}`,
     ``,
     `### 四、下一步建议`,
-    negative ? '1. 立即整理证据并发送律师函；2. 评估财产保全与诉讼；3. 保留录音及转写原文。' : '1. 24 小时内发送书面纪要/还款计划；2. 到期前跟进并留存记录；3. 如逾期未付，升级律师函。',
+    !positive && !negative ? '请补充核对事实，尚无明确还款承诺。' : negative ? '1. 立即整理证据并发送律师函；2. 评估财产保全与诉讼；3. 保留录音及转写原文。' : '1. 24 小时内发送书面纪要/还款计划；2. 到期前跟进并留存记录；3. 如逾期未付，升级律师函。',
     ``,
     `（本纪要由 AI 转写分析生成，请人工校对后使用。）`,
   ].join('\n');
-  return { minutes, points: promises, positive, negative, dispute };
+  return { minutes, points: promises, positive, negative, dispute, consensus };
 }
 
 /* ---------------- 法律咨询兜底 ---------------- */
@@ -666,7 +708,7 @@ function laborCalc(salary, years, mode = 'N') {
 }
 
 module.exports = {
-  LPR, toChineseAmount, fmtMoney, dateStr, parseAmounts, extractDebtor, extractDueDate,
+  LPR, toChineseAmount, fmtMoney, dateStr, validDate, parseAmounts, extractDebtor, extractDueDate,
   detectIntent, collectionFacts, collectionSummary, genCollectionLetter, genLawyerLetter,
   genComplaint, genEvidenceList, genArbitration, contractReview, contractClauseQA, negotiationStrategy,
   analyzeTranscript, consultAnswer, laborCalc, LEGAL_TOPICS,

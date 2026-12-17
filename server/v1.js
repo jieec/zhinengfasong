@@ -1,4 +1,5 @@
 'use strict';
+const rules = require('./rules');
 /**
  * 吾律式 API v1 层
  * - 统一信封 { code, message, data }
@@ -8,9 +9,9 @@
 module.exports = function createV1(ctx) {
   const {
     db, legal, buildDocx, extractDocxText, now, uid, sha256, parseJson, publicUser,
-    createTask, updateTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
+    createTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
     buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
-    buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction, UPLOAD_DIR, DATA_DIR,
+    buildNegotiationForm, buildLaborForm, buildConsultResponse, UPLOAD_DIR, DATA_DIR,
     readJson, json, readBody, agents, quota,
   } = ctx;
   const fs = require('fs');
@@ -251,7 +252,7 @@ module.exports = function createV1(ctx) {
       if (shareM && method === 'GET') {
         const s = db.prepare('SELECT * FROM shares WHERE id = ?').get(shareM[1]);
         if (!s) return fail(res, 404, '分享不存在');
-        return ok(res, { share: { id: s.id, title: s.title, payload: parseJson(s.payload, {}), createdAt: s.created_at } });
+        return ok(res, { share: { id: s.id, title: rules.mask(s.title), payload: rules.maskPayload(parseJson(s.payload, {})), createdAt: s.created_at } });
       }
       if (pathname === '/api/v1/carousel_banners/home' && method === 'GET') return ok(res, { banners: BANNERS });
       if (pathname.startsWith('/api/v1/carousel_banners/') && method === 'POST') return ok(res, { ok: true });
@@ -359,10 +360,6 @@ module.exports = function createV1(ctx) {
         if (!conv) return fail(res, 404, '会话不存在');
         const files = [];
         for (const id of fileIds) { const f = db.prepare('SELECT * FROM files WHERE id = ? AND user_id = ?').get(id, user.id); if (f) files.push(f); }
-        for (const id of kbIds) {
-          const k = db.prepare('SELECT k.*, f.name AS fname, f.text AS ftext FROM kb_items k LEFT JOIN files f ON f.id = k.file_id WHERE k.id = ? AND k.user_id = ?').get(id, user.id);
-          if (k && k.file_id) { const f = db.prepare('SELECT * FROM files WHERE id = ?').get(k.file_id); if (f) files.push(f); }
-        }
         if (conv.title === '新对话') {
           const t = (content || (files[0] && files[0].name) || '新对话').replace(/\s+/g, ' ').trim().slice(0, 24) || '新对话';
           db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(t, conv.id);
@@ -376,7 +373,7 @@ module.exports = function createV1(ctx) {
           resp = { intent: 'consult', text: '抱歉，处理过程中出现异常：' + (err && err.message ? err.message : '未知错误') + '。请稍后重试。', cards: [], trace: [] };
         }
         const trace = resp.trace || [];
-        const meta = { intent: resp.intent, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, trace, thinking: resp.thinking || '' };
+        const meta = { intent: resp.intent, manualReview: !!resp.manualReview, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, trace, thinking: resp.thinking || '' };
         const saved = addMessage(conv.id, 'assistant', resp.text, meta);
         agents.saveRun({ userId: user.id, convId: conv.id, msgId: saved.id, intent: resp.intent, via: (trace[0] && trace[0].via) || 'rule', trace });
         const events = [];
@@ -542,7 +539,7 @@ module.exports = function createV1(ctx) {
         const d = db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(docM[1], user.id);
         if (!d) return fail(res, 404, '文书不存在');
         if (docM[2]) {
-          const buf = buildDocx(d.title, d.content);
+          const buf = buildDocx(rules.mask(d.title), rules.safeText(d.content));
           res.writeHead(200, {
             'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(d.title)}.docx`,
@@ -585,6 +582,8 @@ module.exports = function createV1(ctx) {
       }
       const payM = pathname.match(/^\/api\/v1\/orders\/([\w]+)\/pay$/);
       if (payM && method === 'POST') {
+        const issue = rules.confirmationIssue('pay', (await readJson(req))?.confirmed);
+        if (issue) return fail(res, 400, issue);
         const o = db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(payM[1], user.id);
         if (!o) return fail(res, 404, '订单不存在');
         if (o.status === 'paid') return ok(res, { order: { id: o.id, status: 'paid' }, user: userOut(user), already: true });
@@ -621,6 +620,8 @@ module.exports = function createV1(ctx) {
       }
       const consPayM = pathname.match(/^\/api\/v1\/consultations\/([\w]+)\/pay$/);
       if (consPayM && method === 'POST') {
+        const issue = rules.confirmationIssue('pay', (await readJson(req))?.confirmed);
+        if (issue) return fail(res, 400, issue);
         const c = db.prepare('SELECT * FROM consultations WHERE id = ? AND user_id = ?').get(consPayM[1], user.id);
         if (!c) return fail(res, 404, '预约不存在');
         if (c.order_id) db.prepare("UPDATE orders SET status = 'paid', paid_at = ? WHERE id = ? AND status != 'paid'").run(now(), c.order_id);
@@ -677,7 +678,7 @@ module.exports = function createV1(ctx) {
         if (!c) return fail(res, 404, '会话不存在');
         const id = uid('sh_');
         const msgs = convMessages(c.id).filter((m) => m.id !== b.excludeId);
-        db.prepare('INSERT INTO shares (id, user_id, conv_id, title, payload, created_at) VALUES (?,?,?,?,?,?)').run(id, user.id, c.id, c.title, JSON.stringify({ messages: msgs }), now());
+        db.prepare('INSERT INTO shares (id, user_id, conv_id, title, payload, created_at) VALUES (?,?,?,?,?,?)').run(id, user.id, c.id, rules.mask(c.title), JSON.stringify({ messages: rules.maskPayload(msgs) }), now());
         return ok(res, { id, url: `/share/${id}` });
       }
       if (pathname === '/api/v1/apikeys' && method === 'GET') {

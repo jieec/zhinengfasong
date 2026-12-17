@@ -5,6 +5,8 @@
 
 ## 启动
 
+模型配置见 `.env.example`，通过环境变量设置后启动，未配置有效 Key 时自动使用规则引擎。
+
 ```bash
 # 1) 后端（默认 8787）
 cd D:/桌面/智能法诉系统
@@ -31,39 +33,20 @@ npm run build                    # 产物输出到 ../public
 配置后，单条消息会真正跑「路由 → 规划 → 专家生成 → 辩论校验 → 修订定稿」多 Agent 协作（任一调用失败自动回退规则引擎）：
 
 ```bash
-# Windows PowerShell（DeepSeek 官方，默认推荐）
-$env:LLM_API_KEY="sk-xxxx"
-$env:LLM_API_BASE="https://api.deepseek.com/v1"
-$env:LLM_MODEL_SMALL="deepseek-v4-flash"       # 路由分类 / 信息收集 / 合规校验（最快档，非思考 JSON）
-$env:LLM_MODEL_MAIN="deepseek-v4-pro"          # 专家 Agent 生成回答
-$env:LLM_MODEL_REASONING="deepseek-v4-pro"     # 开启「深度思考」时使用
-$env:LLM_THINKING_PARAM='{"thinking":{"type":"enabled"}}'   # 可选；通义千问改为 {"enable_thinking":true}
+# 已在当前环境设置 LLM_API_KEY 时，测试三档连通性。无 Key 时只做本地 401 回退测试。
+node server/test-llm.js
 node server/server.js
 ```
 
-> 旧模型名 `deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 弃用，请使用 `deepseek-v4-flash` / `deepseek-v4-pro`。
-> 换智谱 BigModel：`LLM_API_BASE="https://open.bigmodel.cn/api/paas/v4"`，小模型 `glm-5.3-flashx`，主模型 `glm-5.4` 或法律垂类 `GLM-Legal`（模型编码以控制台为准），推理模型 `glm-5.4`。
-> 换通义千问（阿里云百炼）：`LLM_API_BASE="https://dashscope.aliyuncs.com/compatible-mode/v1"`，小模型 `qwen-turbo`，主模型 `qwen3-max`，并设 `LLM_THINKING_PARAM={"enable_thinking":true}`。
+如使用本地 `.env`，请按 `.env.example` 配置并用 `node --env-file=.env server/server.js` 启动。测试同样可使用 `--env-file=.env`。不要提交密钥。
 
-### 每个 Agent 的模型推荐与依据
+| 档位 | 默认模型 | 使用方式 |
+|---|---|---|
+| LLM_MODEL_SMALL | deepseek-flash | 路由、槽位、补充质检。显式关闭思考，temperature=0，短 JSON，最多 1024 tokens |
+| LLM_MODEL_MAIN | deepseek-flash | 专家生成，未传 deepThink 时默认开思考，显式 false 时关闭，最多 4096 tokens |
+| LLM_MODEL_REASONING | deepseek-v4-pro | deepThink=true、大额案件的专家生成或连续两次复核失败后的最后一次重试，最多 8192 tokens |
 
-吾律未公开每个 Agent 的具体模型清单；公开信息为自研 PowerLawGLM（基于 ChatGLM-130B 增量训练）与“80% 来自 Agentic workflow、20% 来自模型”的路线。因此本平台按「规则/流程优先、只在关键节点调模型、小模型选最快档、主模型选法律能力强的档、深度思考按需开启」推荐：
-
-| Agent | 档位 | 推荐模型（官方在售） | 官方依据 / 理由 |
-| --- | --- | --- | --- |
-| `RouterAgent` 路由 | small | `deepseek-v4-flash`（备选 `glm-5.3-flashx` / `qwen-turbo`） | DeepSeek 官方默认非思考模型，低延迟低成本，只输出 JSON 意图 |
-| `ReviewAgent` 合规校验 | small | `deepseek-v4-flash`（非思考，JSON） | 只做挑错与免责声明检查，`temperature=0`、`max_tokens=180`、超时 10s，不拖慢主流程 |
-| `ConsultAgent` 法律咨询 | main / reasoning | `deepseek-v4-pro`；法律垂类优先智谱 `glm-5.4` / `GLM-Legal` | DeepSeek 官方旗舰；智谱 GLM-5.4 为旗舰、GLM-Legal 为 2026-10-12 发布的法律垂类模型 |
-| `CollectionAgent` 催款 | main / reasoning | `deepseek-v4-pro` | 核算/状态机走规则不出模型，仅文案生成用主模型，数字不得改动 |
-| `NegotiationInfoCollectAgent` 信息收集 | small | `deepseek-v4-flash` | 槽位抽取/追问，短 JSON、低延迟 |
-| `NegotiationAgent` 谈判 | main / reasoning | `deepseek-v4-pro` | 谈判大纲需要推理，可开深度思考；事实/底线由规则校验 |
-| `LawyerLetterAgent` 律师函 | main | `deepseek-v4-pro`（低温 0.2） | 文书起草，律所审核前仅作草稿 |
-| `ContractReviewAgent` 合同审查 | main / reasoning | `deepseek-v4-pro` | 规则先审 10 类风险，模型补分析；复杂条款可深度思考 |
-| `FilingAgent` 立案 | main | `deepseek-v4-pro` | 起诉状/证据目录文案，预审走规则 |
-| `LaborAgent` 劳动用工 | main | `deepseek-v4-pro` | 补偿测算走规则，模型仅写说明与仲裁申请书 |
-
-- **深度思考**：输入框「深度思考」开关（默认关闭）→ 请求 `options.deepThink=true` → 咨询/催款/合同/谈判切换 `LLM_MODEL_REASONING` 并附加 `LLM_THINKING_PARAM`（默认 `thinking:{type:"enabled"}`）→ 模型返回的 `reasoning_content` 写入 `meta.thinking`，SSE 新增 `thinking` 事件，界面显示可展开的「深度思考过程」面板。
-- **响应速度**：参考吾律“规则承担大部分”，核算、状态机、文书模板、外呼模拟、证据链、风险规则全部确定性执行；模型只用于意图/槽位/质检（小模型，短超时）与面向用户的文案生成（主模型）；深度思考默认关闭，仅用户显式开启时启用推理模型；任何一步失败自动回退规则，不阻塞主流程。
+默认地址为 `https://api.deepseek.com`，可用 `LLM_API_BASE` 覆盖。请求按档位设置 `thinking.type`。兼容通义时可设 `LLM_THINKING_PARAM={"enable_thinking":true}` 切换字段名。思考内容缺失时 `meta.thinking` 为空字符串。大额标记和确定性检查始终有效。
 
 ## 多 Agent 协作（Supervisor 模式，对标吾律「层叠式混合专家智能体协作架构」）
 

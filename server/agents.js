@@ -1,4 +1,5 @@
 'use strict';
+const rules = require('./rules');
 /**
  * 多 Agent 协作运行时（Supervisor 模式，对齐吾律「层叠式混合专家智能体协作」）
  *
@@ -13,7 +14,7 @@ module.exports = function createAgents(deps) {
   const {
     db, legal, now, uid, parseJson, LLM,
     buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
-    buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction,
+    buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction, actionContext, actionMessage,
   } = deps;
 
   db.exec(`
@@ -26,6 +27,10 @@ module.exports = function createAgents(deps) {
     via TEXT,
     trace TEXT,
     created_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS review_drafts (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, conv_id TEXT NOT NULL,
+    task_id TEXT, drafts TEXT NOT NULL, created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS llm_logs (
     id TEXT PRIMARY KEY,
@@ -49,83 +54,87 @@ module.exports = function createAgents(deps) {
   const AGENTS = [
     {
       id: 'router', code: 'RouterAgent', name: '路由 Agent', role: 'supervisor', modelTier: 'small',
-      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-v4-flash（最快档，非思考 JSON；备选 glm-5.3-flashx / qwen-turbo）',
+      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-flash（最快档，非思考 JSON；备选 glm-5.3-flashx / qwen-turbo）',
       desc: '识别用户意图与关键槽位，由 Supervisor 生成多专家任务计划并分发，记录整条协作链路。',
       tools: ['规则意图识别', '小模型意图分类（可选）', '任务规划（Supervisor）'],
       system: '你是法律任务路由器与调度 Supervisor，负责识别意图并把任务拆解给最合适的专家 Agent。',
     },
     {
       id: 'review', code: 'ReviewAgent', name: '合规校验 Agent', role: 'supervisor', modelTier: 'small',
-      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-v4-flash（非思考，输出 JSON）',
+      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-flash（非思考，输出 JSON）',
       desc: '“辩论—校验”机制中的校验方：核对核算金额是否保留、法条引用与免责声明；发现问题向专家提出异议并要求修订；标的额 ≥ 50 万元触发人工复核标记。',
       tools: ['金额一致性检查', '法条引用检查', '免责声明补全', '小模型质检（可选）', '高风险人工复核触发'],
       system: '你是法律内容质检专家，只负责挑错：核对金额、日期、法条引用与免责声明，输出 JSON：{"pass":true/false,"issues":["..."]}，不要改写正文。',
     },
     {
       id: 'consult', code: 'ConsultAgent', name: '法律咨询 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（深度思考时启用 thinking；法律垂类优先智谱 GLM-5.4 / GLM-Legal）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（深度思考时升级 deepseek-v4-pro）',
       desc: '覆盖 7 大法律主题，检索知识库与内置法条要点，由主模型生成结构化回答（支持深度思考），失败回退规则引擎。',
       tools: ['知识库检索', 'llm.main', 'llm.reasoning（深度思考）', '规则兜底'],
       system: '你是资深中国法律咨询专家，回答要结论先行、法条准确、步骤可执行，并提示风险与免责声明。',
     },
     {
       id: 'collection', code: 'CollectionAgent', name: '催款 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（核算走规则不出模型，仅文案由主模型生成）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（核算走规则不出模型，仅文案由主模型生成）',
       desc: '抽取合同/发票/转账记录关键事实，核算逾期利息与违约金，执行「提醒 → 催款函 → 律师函 → 立案」阶梯式催款，支持邮件 + AI 外呼双轨跟进与录音入证据链。',
       tools: ['金额/日期抽取', '逾期利息与违约金计算（规则）', '阶梯式催款状态机', '文书生成', '邮件送达（模拟）', 'AI 外呼（模拟）', '证据链'],
       system: '你是债权催收专家，擅长把核算结果转化为合规、可执行的催收方案（提醒—催款函—律师函—立案），措辞专业克制，不威胁、不骚扰。',
     },
     {
       id: 'negocollect', code: 'NegotiationInfoCollectAgent', name: '谈判信息收集 Agent', role: 'expert', modelTier: 'small',
-      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-v4-flash（槽位抽取/追问）',
+      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-flash（槽位抽取/追问）',
       desc: '沟通前多轮信息收集：自动排除材料中已明确的字段，仅追问缺失项（对方姓名、职务、电话、态度、诉求、底线），为谈判大纲准备结构化参数。',
       tools: ['已填字段识别', '缺失项追问', '结构化槽位抽取'],
       system: '你是电话谈判前的信息收集助手，只做槽位补全与追问，不生成谈判策略，不编造对方姓名或电话。',
     },
     {
       id: 'negotiation', code: 'NegotiationAgent', name: '谈判 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（大纲推理，可深度思考；事实/底线走规则校验）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（大纲推理，可深度思考；事实/底线走规则校验）',
       desc: '生成《谈判大纲》（身份信息/事实陈述/法律依据/沟通诉求/协商底线），“内容 + 联系方式”双重校验后按结构化参数发起 AI 外呼，分析录音转写生成纪要，并输出后续建议（律师函或书面协议）。',
       tools: ['大纲生成', '双重校验', 'AI 外呼（模拟）', '通话转写分析', '纪要入证据链', '还款协议生成'],
       system: '你是电话谈判专家，负责制定谈判目标、底线、让步阶梯与应对话术，所有金额与期限必须与案件事实一致。',
     },
     {
       id: 'letter', code: 'LawyerLetterAgent', name: '律师函 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-v4-pro（低温 0.2；律所审核前仅作草稿）',
+      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-flash（律所审核前仅作草稿）',
       desc: '起草律师函，模拟合作律所电子签章（扣减套餐盖章额度）、发送记录与哈希存证。',
       tools: ['律师函起草', '电子签章（模拟）', '送达存证'],
       system: '你是律师函起草专家，行文须符合中国律师函惯例：事实清楚、法条准确、诉求明确、期限确定，不得夸大或虚构。',
     },
     {
       id: 'contract', code: 'ContractReviewAgent', name: '合同审查 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（规则先审，模型补分析；复杂条款可深度思考）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（规则先审，模型补分析；复杂条款可深度思考）',
       desc: '按甲方/乙方立场识别 10 类风险条款，输出风险评分、审查报告与修订版合同，并支持圈选条款问答。',
       tools: ['条款切分', '风险规则库（规则）', '修订版生成', '条款问答（主模型）'],
       system: '你是合同审查专家，站在指定立场识别风险条款，给出可落地的修改建议与法律依据。',
     },
     {
       id: 'filing', code: 'FilingAgent', name: '立案 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-v4-pro（起诉状文案；预审走规则）',
+      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-flash（起诉状文案；预审走规则）',
       desc: '生成民事起诉状、证据目录（含证明目的与关联性），完成立案材料预审校验并模拟在线提交、返回回执。',
       tools: ['起诉状生成', '证据目录', '立案预审（规则）', '模拟提交'],
       system: '你是诉讼立案专家，熟悉民事起诉状格式与管辖规则，输出须符合法院立案材料要求。',
     },
     {
       id: 'labor', code: 'LaborAgent', name: '劳动用工 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-v4-pro（说明文案；测算走规则）',
+      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-flash（说明文案；测算走规则）',
       desc: '按 N / N+1 / 2N 规则测算经济补偿，并可生成劳动仲裁申请书。',
       tools: ['补偿金测算（规则）', '仲裁申请书'],
       system: '你是劳动用工专家，熟悉劳动合同法与经济补偿计算规则，测算结果必须与规则引擎一致。',
     },
   ];
   const AGENT_MAP = {};
-  AGENTS.forEach((a) => { AGENT_MAP[a.id] = a; });
+  AGENTS.forEach((a) => {
+    if (a.role === 'expert') a.system += '\n' + rules.promptFor(a.id);
+    AGENT_MAP[a.id] = a;
+  });
 
   const INTENT_AGENT = {
     consult: 'consult', family: 'consult', collection: 'collection', contract: 'contract',
     lawyer_letter: 'letter', filing: 'filing', negotiation: 'negocollect', labor: 'labor',
   };
   const ACTION_AGENT = {
+    collection_letter: 'collection', workflow_review: 'review', negotiation_terms: 'negotiation',
     collection_confirm: 'collection', collection_remind: 'collection', collection_dispatch: 'collection',
     collection_send: 'collection', collection_call: 'collection', collection_escalate: 'collection',
     lawyer_letter: 'letter', lawyer_letter_create: 'letter', doc_seal: 'letter',
@@ -143,16 +152,13 @@ module.exports = function createAgents(deps) {
     collection: [
       { agent: 'collection', action: '事实抽取与核算' },
       { agent: 'review', action: '金额与风险复核' },
-      { agent: 'collection', action: '生成催款方案' },
     ],
     contract: [
       { agent: 'contract', action: '条款审查与修订' },
       { agent: 'review', action: '复核风险与免责' },
-      { agent: 'contract', action: '定稿' },
     ],
     negotiation: [
       { agent: 'negocollect', action: '信息收集与槽位识别' },
-      { agent: 'negotiation', action: '谈判大纲与话术' },
       { agent: 'review', action: '合规校验' },
     ],
     consult: [
@@ -177,6 +183,10 @@ module.exports = function createAgents(deps) {
     ],
   };
 
+  for (const [intent, steps] of Object.entries(PLANS)) {
+    steps.push({ agent: INTENT_AGENT[intent], action: '定稿' });
+  }
+
   function logLlm(userId, scene, tier, latencyMs, ok, fallback) {
     try {
       const model = tier === 'small' ? LLM.smallModel : tier === 'reasoning' ? LLM.reasoningModel : LLM.mainModel;
@@ -186,12 +196,15 @@ module.exports = function createAgents(deps) {
   }
 
   /* ---------- 工具：知识库关键词检索（BM25 式二元组打分；接入 embedding 后可替换实现） ---------- */
-  function kbSearch(userId, query, limit = 3) {
+  function kbSearch(userId, query, limit = 3, kbIds = []) {
+    const ids = [...new Set(kbIds.filter(id => typeof id === 'string'))].slice(0, 20);
+    const q = rules.mask(query).replace(/\s+/g, '').slice(0, 160);
+    if (!ids.length && q.length < 2) return [];
+    const filter = ids.length ? ' AND k.id IN (' + ids.map(() => '?').join(',') + ')' : '';
     const rows = db.prepare(
-      "SELECT k.name AS name, f.text AS text FROM kb_items k JOIN files f ON f.id = k.file_id WHERE k.user_id = ? AND f.text IS NOT NULL AND f.text != '' ORDER BY k.created_at DESC LIMIT 80"
-    ).all(userId);
-    const q = String(query || '').replace(/\s+/g, '');
-    if (q.length < 2) return [];
+      "SELECT k.name, f.text FROM kb_items k JOIN files f ON f.id=k.file_id AND f.user_id=k.user_id WHERE k.user_id=? AND f.text != ''" +
+      filter + ' ORDER BY k.created_at DESC LIMIT 80'
+    ).all(userId, ...ids);
     const grams = new Set();
     for (let i = 0; i < q.length - 1; i++) grams.add(q.slice(i, i + 2));
     const scored = [];
@@ -202,11 +215,11 @@ module.exports = function createAgents(deps) {
         const idx = text.indexOf(g);
         if (idx >= 0) { score++; if (first < 0 || idx < first) first = idx; }
       }
-      if (score > 0) {
+      if (score > 0 || (ids.length && !q)) {
         const start = Math.max(0, first - 80);
-        const snippet = text.slice(start, start + 260).replace(/\s+/g, ' ').trim();
+        const snippet = rules.mask(text.slice(Math.max(0, start - 32), start + 292)).slice(0, 260).replace(/\s+/g, ' ').trim();
         const norm = score / Math.sqrt(Math.max(1, grams.size)) + (String(r.name || '').includes(q.slice(0, 2)) ? 0.5 : 0);
-        scored.push({ name: r.name, score: norm, snippet });
+        scored.push({ name: rules.mask(r.name).slice(0, 64), score: norm, snippet });
       }
     }
     scored.sort((a, b) => b.score - a.score);
@@ -214,80 +227,82 @@ module.exports = function createAgents(deps) {
   }
 
   /* ---------- 路由 Agent ---------- */
-  async function classifyWithLlm(user, content) {
+  async function classifyWithLlm(user, input) {
     if (!LLM || !LLM.enabled()) return null;
     const t0 = Date.now();
     const sys = '你是法律任务路由器。把用户消息分类到以下意图之一：collection(催款/欠款追讨)、contract(合同审查/起草)、lawyer_letter(律师函)、filing(起诉/立案/财产保全)、negotiation(谈判策略/通话分析)、labor(劳动用工/裁员补偿/仲裁)、consult(一般法律咨询)。只输出 JSON：{"intent":"...","confidence":0~1}，不要解释。';
     let out = null;
     try {
       const raw = await LLM.complete(
-        [{ role: 'system', content: sys }, { role: 'user', content: String(content || '').slice(0, 800) }],
-        { model: LLM.smallModel, temperature: 0, maxTokens: 60, timeout: 12000 }
+        [{ role: 'system', content: sys }, { role: 'user', content: JSON.stringify(input) }],
+        { tier: 'small', maxTokens: 60, timeout: 5000 }
       );
       if (raw) {
         const m = raw.match(/\{[\s\S]*\}/);
         const j = m ? JSON.parse(m[0]) : null;
-        if (j && INTENTS.includes(j.intent)) out = { intent: j.intent, confidence: Number(j.confidence) || 0.75 };
+        if (j && INTENTS.includes(j.intent) && Number.isFinite(j.confidence) && j.confidence >= 0 && j.confidence <= 1) out = j;
       }
     } catch (_) { out = null; }
-    logLlm(user && user.id, 'route', 'small', Date.now() - t0, !!out, !out);
+    logLlm(user && user.id, 'route', 'small', Date.now() - t0, !!out, !rules.acceptsRoute(out?.confidence));
     return out;
   }
 
-  async function route(user, content, files) {
-    const ruleIntent = legal.detectIntent(content, files);
+  // 动态上下文按 UTF-8 两字节约一 token 估算，不含固定 system。字段来自实参，不记录值。
+  function describe(input) {
+    return { fields: Object.keys(input), estimatedTokens: Math.ceil(Buffer.byteLength(JSON.stringify(input)) / 2) };
+  }
+
+  async function route(user, content, files = []) {
+    const input = { message: rules.mask(content).slice(0, 800) };
+    if (files.length) input.fileNames = files.slice(0, 5).map(f => rules.mask(f.name).slice(0, 64));
+    const detected = legal.detectIntent(input.message, (input.fileNames || []).map(name => ({ name })));
+    const ruleIntent = Object.hasOwn(PLANS, detected) ? detected : 'consult';
+    const start = Date.now();
+    const prediction = await classifyWithLlm(user, input);
+    const accepted = rules.acceptsRoute(prediction?.confidence);
+    const intent = accepted ? prediction.intent : ruleIntent;
+    const reason = accepted ? '小模型' : prediction ? '低置信，回退规则' :
+      LLM?.enabled() ? '模型不可用或意图未知，回退规则' : '规则';
     const step = {
       agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '意图识别',
-      detail: `${INTENT_LABEL[ruleIntent] || ruleIntent} · 规则`, ms: 0, via: 'rule', confidence: 0.95,
+      detail: INTENT_LABEL[intent] + ' · ' + reason, ms: Date.now() - start, via: accepted ? 'llm' : 'rule',
+      confidence: prediction?.confidence ?? null, context: describe(input),
     };
-    if (LLM && LLM.enabled()) {
-      const t0 = Date.now();
-      const llmOut = await classifyWithLlm(user, content);
-      step.ms = Date.now() - t0;
-      if (llmOut && llmOut.intent && (llmOut.confidence == null || llmOut.confidence >= 0.6)) {
-        step.detail = `${INTENT_LABEL[llmOut.intent] || llmOut.intent} · 小模型`;
-        step.via = 'llm';
-        step.confidence = Math.round(llmOut.confidence * 100) / 100;
-        return { intent: llmOut.intent, step, ruleIntent };
-      }
-    }
-    return { intent: ruleIntent, step, ruleIntent };
+    return { intent, step, ruleIntent };
   }
 
   /* ---------- 复核工具（辩论—校验） ---------- */
-  function moneyTokens(s) {
-    return [...String(s || '').matchAll(/(\d[\d,]*(?:\.\d+)?)\s*元/g)].map((m) => m[1].replace(/,/g, '').replace(/\.00$/, ''));
-  }
-  function ruleReview(draft, baseText) {
-    const issues = [];
-    const d = String(draft || '');
-    if (!/仅供参考|不构成正式法律意见/.test(d)) issues.push('缺少免责声明');
-    const base = moneyTokens(baseText);
-    if (base.length) {
-      const dn = d.replace(/,/g, '');
-      const uniq = [...new Set(base)].slice(0, 6);
-      const missing = uniq.filter((x) => !dn.includes(x));
-      if (missing.length > Math.max(1, Math.floor(uniq.length / 3))) {
-        issues.push('核算金额未完整保留：' + missing.slice(0, 3).map((x) => x + ' 元').join('、'));
-      }
-    }
-    return issues;
+  function reviewStep(trace, action, detail, via = 'rule', ms = 0) {
+    const { id, code, name } = AGENT_MAP.review;
+    trace.push({ agent: id, code, name, action, detail: rules.mask(detail), ms, via });
   }
 
-  async function llmReview(user, draft, intent) {
+  // 先检查原稿，再对可修复项做确定性处理。事实冲突的文案绝不进入质检模型或最终输出。
+  function checkDraft(trace, draft, base, source) {
+    const issues = rules.reviewText(draft, base, source);
+    if (issues.length) {
+      reviewStep(trace, '规则拦截', issues.join('；'));
+      trace.at(-1).context = describe({ draft, facts: base });
+    }
+    if (issues.some(issue => issue.startsWith('R-005'))) return null;
+    const clean = rules.safeText(draft);
+    return rules.reviewText(clean, base, source).length ? null : clean;
+  }
+
+  async function llmReview(user, input, timeout) {
     if (!LLM || !LLM.enabled()) return null;
     const t0 = Date.now();
     const sys = '你是法律内容质检专家。检查草稿是否存在：金额/日期与核算不一致、编造法条或案例、缺少风险提示、缺少免责声明、承诺无法兑现的结果。只输出 JSON：{"pass":true或false,"issues":["问题1"]}，issues 最多 3 条，没有问题输出空数组。';
     let out = null;
     try {
       const raw = await LLM.complete(
-        [{ role: 'system', content: sys }, { role: 'user', content: `任务类型：${INTENT_LABEL[intent] || intent}\n草稿：\n${String(draft || '').slice(0, 3500)}` }],
-        { model: LLM.smallModel, temperature: 0, maxTokens: 180, timeout: 10000 }
+        [{ role: 'system', content: sys }, { role: 'user', content: JSON.stringify(input) }],
+        { tier: 'small', maxTokens: 180, timeout }
       );
       if (raw) {
         const m = raw.match(/\{[\s\S]*\}/);
         const j = m ? JSON.parse(m[0]) : null;
-        if (j) out = { pass: !!j.pass, issues: Array.isArray(j.issues) ? j.issues.filter((x) => typeof x === 'string').slice(0, 3) : [] };
+        if (typeof j?.pass === 'boolean') out = { pass: j.pass === true, issues: Array.isArray(j.issues) ? j.issues.filter((x) => typeof x === 'string').slice(0, 3) : [] };
       }
     } catch (_) { out = null; }
     logLlm(user && user.id, 'review', 'small', Date.now() - t0, !!out, !out);
@@ -295,91 +310,89 @@ module.exports = function createAgents(deps) {
   }
 
   /* ---------- 专家模型调用（生成 / 修订） ---------- */
-  async function expertGenerate(user, agent, ctx) {
+  async function expertGenerate(user, agent, input, deepThink) {
     if (!LLM || !LLM.enabled()) return null;
     const t0 = Date.now();
-    const useReason = !!ctx.deepThink && ['consult', 'collection', 'contract', 'negotiation'].includes(agent.id);
-    const model = useReason ? LLM.reasoningModel : (agent.modelTier === 'small' ? LLM.smallModel : LLM.mainModel);
-    const sys = (agent.system || `你是${agent.name}。`) + ' 输出中文 Markdown；金额、日期、期限、法条必须与系统给出的结构化结果完全一致，不得改动或编造；结尾必须包含免责声明（“仅供参考，不构成正式法律意见”）。';
-    const prompt = [
-      `用户原始输入：${String(ctx.content || '').slice(0, 1200)}`,
-      ctx.kbHits && ctx.kbHits.length ? `知识库参考：${ctx.kbHits.map((h) => h.name + '：' + String(h.snippet || '').slice(0, 300)).join('；')}` : '',
-      `系统规则引擎已完成的结构化结果（必须完整保留其中的金额、日期、期限、法条与操作步骤，不得改动数字）：\n${String(ctx.baseText || '').slice(0, 4000)}`,
-      ctx.issues && ctx.issues.length ? `复核意见（请逐条修正，不要遗漏）：\n- ${ctx.issues.join('\n- ')}` : '',
-      ctx.issues && ctx.issues.length
-        ? '请输出修订后的完整回复（保持原有结构，修正复核意见指出的问题）。'
-        : '请以该领域专家身份输出面向用户的专业回复：结论先行，补充风险提示与下一步建议，保留所有核算数字与文书要素。',
-    ].filter(Boolean).join('\n\n');
-    const out = await LLM.completeFull(
-      [{ role: 'system', content: sys }, { role: 'user', content: prompt }],
-      { model, temperature: 0.2, maxTokens: 1500, timeout: useReason ? 90000 : 45000, thinking: useReason }
-    );
+    const useReason = deepThink === true;
+    const tier = useReason ? 'reasoning' : 'main';
+    const sys = agent.system + '\n输出中文 Markdown，保留规则结果和操作步骤。有复核意见时逐条修正后返回完整回复。';
+    const grounding = agent.id === 'collection' ? [
+      'metrics 是唯一允许的金额和日期清单。开头逐行照抄每个字段名和值，格式为“字段名：值”，逐字保留数字、单位和小数位。',
+      ...(input.reportOnly ? ['仅输出纯文本核算摘要，勿使用 Markdown，勿重复办理步骤、按钮、追问或文档正文。'] : []),
+      '禁止新增金额、日期或自行推算费用。付款日期为待确认时只能写“约定付款日期：待确认”，不得推断日期或输出利息、违约金、减免金额，连零元也不要写。',
+      '规则、阈值和修订意见仅供内部检查，不得复述规则编号、阈值或错误值。不要编造元数据。只输出面向用户的简短方案、待确认项及完整免责声明，限 500 字。',
+    ].join('\n') : '';
+    const prompt = JSON.stringify(input);
+    let out;
+    try {
+      out = await LLM.completeFull(
+        [{ role: 'system', content: sys + '\n' + grounding }, { role: 'user', content: prompt }],
+        { tier, deepThink, timeout: useReason ? 120000 : 45000, maxTokens: useReason ? 6144 : 4096 }
+      );
+    } catch { out = null; }
     const ok = !!(out && out.content);
-    logLlm(user.id, agent.id, useReason ? 'reasoning' : agent.modelTier, Date.now() - t0, ok, !ok);
+    logLlm(user.id, agent.id, tier, Date.now() - t0, ok, !ok);
     if (!ok) return null;
     return { text: out.content, reasoning: out.reasoning || '', model: out.model, deep: useReason };
   }
 
   /* ---------- 单条消息：路由 → 规划 → 专家执行 → 复核 → 修订/定稿 ---------- */
   async function runMessage({ user, conv, content, files = [], options = {}, kbIds = [] }) {
-    const deepThink = !!options.deepThink;
     const trace = [];
-    const routed = await route(user, content, files);
+    // 先发起路由网络请求，等待期间执行本地 SQLite 检索。
+    const routing = route(user, content, files);
+    let kbHits = [];
+    try { kbHits = kbSearch(user.id, content, 3, kbIds); } catch { /* 检索不可用时继续 */ }
+    const routed = await routing;
     const intent = routed.intent;
     trace.push(routed.step);
     const agentId = INTENT_AGENT[intent] || 'consult';
-    const agent = AGENT_MAP[agentId];
     const tAgent = Date.now();
 
     // Supervisor 任务规划：多专家分工链
     const plan = PLANS[intent] || PLANS.consult;
     trace.push({
-      agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '任务规划（Supervisor）',
+      agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '任务规划（Supervisor）', context: describe({ intent }),
       detail: plan.map((p) => `${AGENT_MAP[p.agent].name}·${p.action}`).join(' → '), ms: 0, via: 'rule',
     });
 
-    // 工具：知识库检索（命中则记录链路；咨询场景把片段作为参考材料交给主模型）
-    let kbHits = [];
-    try { kbHits = kbSearch(user.id, content, 3); } catch (_) { kbHits = []; }
-    const contextFiles = files.slice();
-    if (kbHits.length) {
-      trace.push({
-        agent: agentId, code: agent.code, name: agent.name, action: '调用工具 · 知识库检索',
-        detail: `命中 ${kbHits.length} 条：${kbHits.map((h) => h.name).join('、')}`, ms: 0, via: 'tool',
-      });
-      if (intent === 'consult' || intent === 'family') {
-        kbHits.forEach((h) => contextFiles.push({ name: '知识库 · ' + h.name, text: h.snippet }));
-      }
+    // 本地规则工具需要完整的本次材料，合同正文、账号和对话对象不进入生成提示词。
+    const attachments = files.map(({ name, text }) => ({ name, text }));
+    const stance = String(options.stance || '甲方').slice(0, 20);
+    const focus = (Array.isArray(options.focus) ? options.focus : ['付款风险', '违约责任', '争议解决'])
+      .filter(x => typeof x === 'string').slice(0, 8).map(x => x.slice(0, 32));
+    const slots = agentId === 'contract' ? { stance, focus } : {};
+    if (agentId === 'consult') {
+      slots.question = rules.mask(content).slice(0, 1200);
+      if (attachments.length) slots.excerpts = attachments.slice(0, 3).map(f => rules.mask(f.text).slice(0, 600));
     }
-    if (intent === 'negotiation') {
-      trace.push({
-        agent: 'negocollect', code: AGENT_MAP.negocollect.code, name: AGENT_MAP.negocollect.name, action: '沟通前信息收集',
-        detail: '识别材料中已知字段并自动预填，待补充：对方联系人姓名、联系电话、协商底线', ms: 0, via: 'rule',
-      });
+    const contextFiles = attachments.slice(0, 3).map(f => ({ name: rules.mask(f.name).slice(0, 64) }));
+    if (agentId === 'consult') {
+      for (const h of kbHits) contextFiles.push({ name: '知识库 · ' + h.name });
     }
-    if (intent === 'collection') {
-      trace.push({
-        agent: 'collection', code: AGENT_MAP.collection.code, name: AGENT_MAP.collection.name, action: '事实抽取与核算',
-        detail: '抽取合同/发票/转账记录关键事实，核算欠款本金、逾期利息（LPR）与违约金（日万分之五）', ms: 0, via: 'rule',
-      });
-    }
-
+    const identity = { id: user.id };
+    if (intent === 'contract') identity.plan_code = user.plan_code;
+    const local = intent === 'contract' ? { attachments, ...slots }
+      : ['collection', 'negotiation'].includes(intent) ? { message: content, attachments }
+      : agentId === 'consult' ? { question: slots.question, fileNames: contextFiles }
+      : { message: content };
+    const task = { id: conv.id };
     let resp;
     try {
       if (intent === 'collection') {
-        resp = buildCollectionResponse(user, conv, content + '\n' + files.map((f) => f.text || '').join('\n'), files, options);
+        resp = buildCollectionResponse(identity, task, local.message, local.attachments, options);
       } else if (intent === 'contract') {
-        resp = buildContractResponse(user, conv, content, files, options);
+        resp = buildContractResponse(identity, task, '', local.attachments, { stance: local.stance, focus: local.focus });
       } else if (intent === 'lawyer_letter') {
-        resp = buildLawyerLetterForm(user, conv, content);
+        resp = buildLawyerLetterForm(identity, task, local.message);
       } else if (intent === 'filing') {
-        resp = buildFilingForm(user, conv, content);
+        resp = buildFilingForm(identity, task, local.message);
       } else if (intent === 'negotiation') {
-        resp = buildNegotiationForm(user, conv, content);
+        resp = buildNegotiationForm(identity, task, [local.message, ...local.attachments.map(a => a.text)].join('\n'));
       } else if (intent === 'labor') {
-        resp = buildLaborForm(user, conv, content);
+        resp = buildLaborForm(identity, task, local.message);
       } else {
-        resp = await buildConsultResponse(user, conv, content, contextFiles, options, intent);
+        resp = await buildConsultResponse(identity, task, local.question, local.fileNames, {}, intent);
       }
     } catch (err) {
       resp = {
@@ -388,16 +401,32 @@ module.exports = function createAgents(deps) {
     }
     resp.intent = resp.intent || intent;
 
-    const ruleText = String(resp.text || '');
+    return finishResponse({ user, conv, intent, agentId, local, trace, resp, tAgent, slots, content, options, kbHits });
+  }
+
+  // 事实确认后的催款报告沿用同一套生成、复核、修订与降级逻辑。
+  async function finishResponse({ user, conv, intent, agentId, local, trace, resp, tAgent,
+    slots = {}, content = '', options = {}, kbHits = [] }) {
+    const agent = AGENT_MAP[agentId];
+    const ruleText = rules.mask(resp.baseText ?? resp.text);
+    delete resp.baseText;
     let usedLlm = !!resp.usedLlm;
     let thinking = resp.thinking || '';
     let deepUsed = !!resp.deepUsed;
 
-    // 接入模型时：专家 Agent 用模型生成面向用户的专业回复（咨询已在 buildConsultResponse 内完成）
     const isConsult = agentId === 'consult';
-    const substantive = isConsult || intent === 'collection' || (intent === 'contract' && resp.taskId);
-    if (!isConsult && substantive && LLM && LLM.enabled()) {
-      const g = await expertGenerate(user, agent, { content, baseText: ruleText, kbHits, deepThink });
+    const deepThink = resp.manualReview ? true : options.deepThink;
+    const substantive = isConsult || (intent === 'collection' && !resp.intakeOnly) || (intent === 'contract' && resp.taskId);
+    delete resp.intakeOnly;
+    const input = { ...rules.maskPayload(slots), ruleResult: ruleText.slice(0, 4000) };
+    if (resp.metrics) input.metrics = resp.metrics;
+    if (resp.reportOnly) input.reportOnly = true;
+    delete resp.metrics;
+    if (substantive && kbHits.length) input.knowledge = kbHits.map(h => h.snippet);
+    const expert = { agent: agentId, code: agent.code, name: agent.name };
+    const generate = substantive && !usedLlm && LLM?.enabled();
+    if (generate) {
+      const g = await expertGenerate(user, agent, input, deepThink);
       if (g && g.text) {
         resp.text = g.text;
         usedLlm = true;
@@ -407,69 +436,104 @@ module.exports = function createAgents(deps) {
     }
 
     trace.push({
-      agent: agentId, code: agent.code, name: agent.name, action: usedLlm ? '生成回复' : '生成回复（规则/模板）',
+      ...expert, context: describe(local), ...(generate ? { modelContext: describe(input) } : {}), action: usedLlm ? '生成回复' : '生成回复（规则/模板）',
       detail: `${INTENT_LABEL[resp.intent] || resp.intent} · ${usedLlm ? (deepUsed ? '推理模型（深度思考）' : '主模型') : (kbHits.length && isConsult ? '规则兜底（含知识库参考）' : '规则/模板')}`,
       ms: Date.now() - tAgent, via: usedLlm ? 'llm' : 'rule',
     });
 
-    /* ReviewAgent：辩论—校验（规则检查 + 小模型质检；有异议退回专家修订，再复核） */
-    const review = AGENT_MAP.review;
-    const tRev = Date.now();
-    const baseForReview = isConsult ? ruleText : ruleText;
-    let issues = ruleReview(resp.text, baseForReview);
-    let reviewVia = 'rule';
-    if (LLM && LLM.enabled() && usedLlm) {
-      const lr = await llmReview(user, resp.text, resp.intent);
-      if (lr) {
-        reviewVia = 'llm';
-        if (lr.issues && lr.issues.length) issues = [...new Set(issues.concat(lr.issues))];
-      }
-    }
-    if (issues.length) {
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '提出异议（辩论—校验）',
-        detail: issues.slice(0, 3).join('；'), ms: Date.now() - tRev, via: reviewVia,
-      });
-      let fixed = null;
-      let reviseVia = 'rule';
-      if (LLM && LLM.enabled() && usedLlm && !isConsult) {
-        const rv = await expertGenerate(user, agent, { content, baseText: ruleText, draft: resp.text, issues, deepThink: false });
-        if (rv && rv.text) {
-          const still = ruleReview(rv.text, baseForReview);
-          if (still.length < issues.length) { fixed = rv.text; reviseVia = 'llm'; }
+    if (generate && !usedLlm) reviewStep(trace, 'R-018 降级', '专家调用失败，使用规则模板');
+    const facts = rules.reviewFacts(ruleText, isConsult || intent === 'contract' ? rules.mask(content) : '');
+    let approved = null;
+    let bestIssues = Infinity;
+    let feedback = [];
+    // 最多三次生成，各档独立超时。未通过的草稿仅留在本地，不回传到消息或共享 trace。
+    const drafts = [];
+    let previousFields = new Set();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const start = Date.now();
+      if (usedLlm) drafts.push(rules.mask(resp.text));
+      const clean = checkDraft(trace, resp.text, facts);
+      const context = describe({ draft: clean ?? resp.text, facts });
+      let issues = clean ? [] : rules.reviewText(resp.text, facts);
+      let via = 'rule';
+      let modelContext;
+      let unavailable = false;
+      if (clean && usedLlm) {
+        const reviewInput = { draft: clean.slice(0, 3500), facts: JSON.stringify(facts).slice(0, 1600) };
+        modelContext = describe(reviewInput);
+        const extra = await llmReview(user, reviewInput, 7000);
+        unavailable = !extra;
+        if (extra) {
+          via = 'llm';
+          issues = [...new Set(extra.issues)];
+          if (!extra.pass && !issues.length) issues.push('模型质检未通过');
         }
       }
-      if (!fixed) {
-        fixed = String(resp.text || '');
-        if (!/仅供参考|不构成正式法律意见/.test(fixed)) fixed += '\n\n> 内容由 AI 生成，仅供参考，不构成正式法律意见；重要事项建议咨询专业律师或发起人工专家审核。';
+      const diffs = clean ? [] : rules.factDiff(resp.text, facts);
+      if (!clean) reviewStep(trace, '确定性拦截，跳过模型质检', issues.join('；'));
+      else if (usedLlm) reviewStep(trace, '确定性检查通过', '已执行模型补充质检');
+      const improved = issues.length < bestIssues;
+      // 已有异议后，质检超时不得算作问题清零。
+      const accept = clean && improved && !issues.length && !(attempt && unavailable);
+      const detail = unavailable ? '补充质检不可用，回退规则' : issues.length ? issues.join('；') : '确定性检查通过';
+      reviewStep(trace, accept ? '复核通过' : improved ? '复核异议' : '问题未减少，拒绝修订', detail, via, Date.now() - start);
+      const step = trace.at(-1);
+      step.context = context;
+      if (modelContext) step.modelContext = modelContext;
+      if (accept) { approved = clean; break; }
+      if (improved && issues.length) {
+        bestIssues = issues.length;
+        feedback = issues.map(x => rules.mask(x).slice(0, 160)).slice(0, 3);
       }
-      resp.text = fixed;
-      trace.push({
-        agent: agentId, code: agent.code, name: agent.name, action: '按复核意见修订',
-        detail: `处理 ${issues.length} 项复核意见（${reviseVia === 'llm' ? '模型修订' : '规则修订'}）`, ms: 0, via: reviseVia,
-      });
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '复核通过',
-        detail: '修订稿已通过合规校验', ms: 0, via: 'rule',
-      });
-    } else {
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '合规校验（辩论—校验）',
-        detail: `法条引用已核对 · 核算金额一致 · 免责声明已包含${reviewVia === 'llm' ? ' · 小模型质检通过' : ''}`,
-        ms: Date.now() - tRev, via: reviewVia,
-      });
+      if (!usedLlm || !LLM?.enabled() || attempt === 2 || unavailable) break;
+      const repeated = diffs.find(d => previousFields.has(d.rule + ':' + d.field));
+      if (repeated) {
+        reviewStep(trace, '停止升级', repeated.rule + ' 同一字段连续失败：' + repeated.field + '，改用规则模板');
+        break;
+      }
+      previousFields = new Set(diffs.map(d => d.rule + ':' + d.field));
+      const revisionInput = { ...input, issues: feedback };
+      if (diffs.length) revisionInput.corrections = diffs.slice(0, 8).map(d => ({
+        ...d, expected: d.expected.slice(0, 120), actual: rules.mask(d.actual).slice(0, 120),
+      }));
+      const t = Date.now();
+      const revision = await expertGenerate(user, agent, revisionInput, attempt === 1 ? true : deepThink);
+      trace.push({ ...expert, action: attempt ? '推理档重试' : '专家修订', detail: revision ? '待重新复核' : '调用失败',
+        context: describe(revisionInput), ms: Date.now() - t, via: revision ? 'llm' : 'rule' });
+      if (!revision) {
+        reviewStep(trace, 'R-018 降级', '模型超时或调用失败，回退规则模板');
+        break;
+      }
+      resp.text = revision.text;
+      thinking = revision.reasoning || '';
     }
+    if (!approved) {
+      thinking = '';
+      approved = rules.safeText(ruleText);
+      if (drafts.length) {
+        try {
+          db.prepare('INSERT INTO review_drafts (id,user_id,conv_id,task_id,drafts,created_at) VALUES (?,?,?,?,?,?)')
+            .run(uid('draft_'), user.id, conv.id, resp.taskId || null, JSON.stringify(drafts), now());
+          reviewStep(trace, '保留草稿', '本地保存 ' + drafts.length + ' 份脱敏草稿');
+        } catch { reviewStep(trace, '草稿保存失败', '继续返回规则模板'); }
+      }
+      reviewStep(trace, '退回规则模板', '生成稿未通过复核，已使用规则模板');
+      trace.at(-1).context = describe({ ruleResult: ruleText });
+    }
+    resp.text = approved;
     if (resp.manualReview) {
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '人工复核触发',
-        detail: '标的额 ≥ 50 万元的高风险案件，已标记转人工复核', ms: 0, via: 'rule',
-      });
+      resp.text = rules.MANUAL_DRAFT + '\n\n' + resp.text;
+      reviewStep(trace, '人工复核触发', 'R-008 标的额 ≥ 50 万元，未复核前只出草稿');
+      trace.at(-1).context = describe({ manualReview: true });
     }
+    trace.push({ ...expert, action: '定稿', detail: resp.manualReview ? '仅草稿，待人工复核' : '输出复核结果',
+      context: describe({ text: resp.text, manualReview: !!resp.manualReview }), ms: 0, via: 'rule' });
 
-    return { ...resp, trace, thinking, agent: agentId, agentCode: agent.code, kbHits: kbHits.map((h) => h.name) };
+    return { ...resp, trace, thinking: rules.mask(thinking), agent: agentId, agentCode: agent.code, kbHits: kbHits.map((h) => rules.mask(h.name)) };
   }
 
   /* ---------- 动作：路由 Agent 分发 → 对应专家 Agent 执行 ---------- */
+  const activeReports = new Map();
   async function runAction(kind, user, body) {
     const t0 = Date.now();
     const agentId = ACTION_AGENT[kind] || 'consult';
@@ -477,11 +541,38 @@ module.exports = function createAgents(deps) {
     const trace = [
       { agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '动作分发', detail: kind, ms: 0, via: 'rule' },
     ];
-    const out = await handleAction(kind, user, body);
-    trace.push({
-      agent: agentId, code: agent.code, name: agent.name, action: '执行动作',
-      detail: kind, ms: Date.now() - t0, via: 'rule',
-    });
+    let context = actionContext(kind, user, body);
+    if (context.error) return { error: context.error, trace };
+    const { manualReview, notice, stops } = rules.checkAction(kind, body.confirmed, context);
+    if (notice && !stops.length) reviewStep(trace, '人工复核触发', notice);
+    let out;
+    if (stops.length) {
+      reviewStep(trace, '规则拦截', stops.join('；'));
+      const cards = context.retryCard ? [context.retryCard] : [];
+      out = actionMessage(user, body, stops.join('；'), cards, { manualReview, draft: true });
+    } else {
+      const review = (draft, base, source) => checkDraft(trace, draft, rules.reviewFacts(rules.mask(base), rules.mask(source))) || rules.safeText(base);
+      if (kind === 'collection_remind' && context.report && LLM?.enabled()) {
+        const { task, data, report } = context;
+        if (!activeReports.has(task.id)) {
+          const job = finishResponse({ user, conv: { id: task.conv_id }, intent: 'collection', agentId,
+            local: { metrics: report.metrics }, trace: [], resp: report, tAgent: Date.now(),
+            options: { deepThink: data.deepThink } });
+          activeReports.set(task.id, job.finally(() => activeReports.delete(task.id)));
+        }
+        const response = await activeReports.get(task.id);
+        trace.push(...response.trace);
+        // 等待过程中可能已有相同请求完成。重新读取当前阶段，事务内按任务复用首次结果。
+        context = actionContext(kind, user, body);
+        if (context.error) return { error: context.error, trace };
+        context.reportText = response.text;
+      }
+      out = await handleAction(kind, user, body, { review, manualReview, context });
+      trace.push({
+        agent: agentId, code: agent.code, name: agent.name, action: '执行动作',
+        detail: kind, ms: Date.now() - t0, via: 'rule',
+      });
+    }
     if (out && out.message) {
       const m = out.message;
       const meta = Object.assign({}, m.meta || {}, { trace });
@@ -502,5 +593,5 @@ module.exports = function createAgents(deps) {
     return AGENTS.map((a) => Object.assign({}, a));
   }
 
-  return { list, get: (id) => AGENT_MAP[id] || null, runMessage, runAction, saveRun, kbSearch, AGENTS, PLANS };
+  return { route, list, get: (id) => AGENT_MAP[id] || null, runMessage, runAction, saveRun, kbSearch, AGENTS, PLANS };
 };
