@@ -63,6 +63,21 @@ test('R-008 50 万边界与草稿标记', async () => {
   const out = await runtime().runMessage(request);
   assert.ok(hasTrace(out, 'R-008') && out.manualReview && out.text.includes(rules.MANUAL_DRAFT));
 });
+test('R-008 大额专家生成升级推理档，保留人工复核', async () => {
+  const tiers = [];
+  const LLM = {
+    enabled: () => true,
+    complete: async () => null,
+    completeFull: async (messages, options) => {
+      tiers.push(options.tier);
+      return { content: disclosed(base) };
+    },
+  };
+  const out = await runtime({ LLM }).runMessage({ ...request, options: { deepThink: false } });
+  assert.deepEqual(tiers, ['reasoning']);
+  assert.ok(out.manualReview && hasTrace(out, 'R-008'));
+});
+
 test('R-010 占位称呼及无效电话均拦截，支持带区号座机', () => {
   for (const counterpartyName of ['对方负责人', '待确认', '张某某', '联系人', '']) {
     assert.match(playbook.negotiationValidate({ counterpartyName, phone: '13812345678' }), /R-010/);
@@ -122,7 +137,8 @@ test('无模型 key 仍执行 R-012、R-013 并记录 trace', async () => {
   assert.doesNotMatch(out.text, /13812345678/);
   assert.match(out.text, /内容由 AI 生成/);
 });
-test('R-005 初稿和修订稿均冲突时回退，模型不能放行', async () => {
+test('R-005 两次失败升级推理档，仍冲突时回退', async () => {
+  const tiers = [];
   let generations = 0;
   let reviews = 0;
   const LLM = {
@@ -132,17 +148,19 @@ test('R-005 初稿和修订稿均冲突时回退，模型不能放行', async ()
       if (messages[0].content.includes('质检')) reviews++;
       return '{"pass":true,"issues":[]}';
     },
-    completeFull: async messages => {
+    completeFull: async (messages, options) => {
+      tiers.push(options.tier);
       generations++;
       assert.match(messages[0].content, /R-005/);
       assert.doesNotMatch(JSON.stringify(messages), /13812345678/);
       return { content: disclosed(base.replace('500,000.00', '999999')), reasoning: '未通过内容' };
     },
   };
-  const out = await runtime({ LLM }).runMessage(request);
-  assert.equal(generations, 2);
+  const out = await runtime({ LLM, buildCollectionResponse: () => ({ text: '本金 500 元', cards: [] }) }).runMessage(request);
+  assert.equal(generations, 3);
+  assert.deepEqual(tiers, ['main', 'main', 'reasoning']);
   assert.equal(reviews, 0);
-  assert.ok(hasTrace(out, 'R-005') && out.text.includes(base));
+  assert.ok(hasTrace(out, 'R-005') && out.text.includes('本金 500 元'));
   assert.doesNotMatch(out.text + out.thinking, /999999|未通过内容/);
 });
 test('模型质检仅收到合规草稿，修订改错金额仍拦截', async () => {
@@ -161,7 +179,7 @@ test('模型质检仅收到合规草稿，修订改错金额仍拦截', async ()
   };
   const out = await runtime({ LLM }).runMessage(request);
   assert.equal(reviews, 1);
-  assert.equal(generations, 2);
+  assert.equal(generations, 3);
   assert.ok(hasTrace(out, 'R-013') && hasTrace(out, 'R-005'));
   assert.doesNotMatch(out.text, /另付|13812345678/);
 });

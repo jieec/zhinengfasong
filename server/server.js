@@ -59,71 +59,18 @@ function publicUser(u) {
   return { id: u.id, phone: u.phone, name: u.name, profession: u.profession, city: u.city, ageRange: u.age_range, needs: u.needs, planCode: u.plan_code, planExpire: u.plan_expire, createdAt: u.created_at };
 }
 
-/* ---------------- optional LLM gateway（OpenAI 兼容，支持小/主/推理三档与深度思考参数） ---------------- */
-function parseThinkingParam() {
-  const raw = process.env.LLM_THINKING_PARAM;
-  if (raw) { try { return JSON.parse(raw); } catch (_) { /* 回退默认 */ } }
-  // 默认按 DeepSeek / 智谱 通用写法：thinking: {type:"enabled"}；通义可设 LLM_THINKING_PARAM={"enable_thinking":true}
-  return { thinking: { type: 'enabled' } };
-}
-const LLM = {
-  base: (process.env.LLM_API_BASE || process.env.OPENAI_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/$/, ''),
-  key: process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || process.env.DEEPSEEK_API_KEY || '',
-  model: process.env.LLM_MODEL || 'deepseek-v4-flash',
-  smallModel: process.env.LLM_MODEL_SMALL || process.env.LLM_MODEL || 'deepseek-v4-flash',
-  mainModel: process.env.LLM_MODEL_MAIN || process.env.LLM_MODEL || 'deepseek-v4-pro',
-  reasoningModel: process.env.LLM_MODEL_REASONING || process.env.LLM_MODEL_MAIN || process.env.LLM_MODEL || 'deepseek-v4-pro',
-  thinkingParam: parseThinkingParam(),
-  enabled() { return !!this.key; },
-  async completeFull(messages, opts = {}) {
-    if (!this.key) return null;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), opts.timeout || 45000);
-    try {
-      const body = {
-        model: opts.model || this.model,
-        messages: rules.maskPayload(messages),
-        temperature: opts.temperature == null ? 0.3 : opts.temperature,
-        max_tokens: opts.maxTokens || 1800,
-        stream: false,
-      };
-      if (opts.thinking) Object.assign(body, this.thinkingParam, opts.thinkingParam || {});
-      const r = await fetch(this.base + '/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + this.key },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      if (!r.ok) return null;
-      const data = await r.json();
-      const msg = data && data.choices && data.choices[0] && data.choices[0].message;
-      if (!msg) return null;
-      return {
-        content: msg.content || '',
-        reasoning: msg.reasoning_content || msg.reasoning || '',
-        model: body.model,
-        usage: data.usage || null,
-      };
-    } catch (_) { return null; } finally { clearTimeout(timer); }
-  },
-  async complete(messages, opts = {}) {
-    const r = await this.completeFull(messages, opts);
-    return r ? r.content : null;
-  },
-};
+const LLM = require('./llm').createGateway();
 
 const SYSTEM_PROMPT = '你是“智数 AI 律师”，一名严谨、务实的中国法律 AI 助手。请用中文回答，结构清晰、可执行，引用中国现行法律法规时确保准确；无法确定的内容要明确提示不确定性，不得编造法条或案例；涉及重大权益时提示咨询执业律师。回答使用 Markdown。';
 
 async function llmConsult(question, contextText, opts = {}) {
   if (!LLM.enabled()) return null;
   const fallback = legal.consultAnswer(question);
-  const deep = !!opts.deepThink;
+  const deep = opts.deepThink === true;
   const out = await LLM.completeFull([
     { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('consult') },
     { role: 'user', content: `用户问题：${question}\n${contextText ? '参考材料：' + rules.mask(contextText).slice(0, 6000) : ''}\n\n以下是系统检索到的法律要点，请在此基础上生成更完整、准确的回答（保留结论、法律依据、操作步骤、风险提示结构，并给出免责声明）：\n${fallback}` },
-  ], deep
-    ? { model: LLM.reasoningModel, temperature: 0.2, maxTokens: 2400, timeout: 90000, thinking: true }
-    : { model: LLM.mainModel, temperature: 0.3, maxTokens: 1800 });
+  ], { tier: 'main', deepThink: opts.deepThink, maxTokens: deep ? 6144 : 4096 });
   if (!out) return null;
   return { text: out.content, reasoning: out.reasoning || '', model: out.model, deep };
 }
@@ -425,7 +372,7 @@ async function buildConsultResponse(user, conv, content, files, options, intentL
   let thinking = '';
   let deepUsed = false;
   if (LLM.enabled()) {
-    const out = await llmConsult(content, fileText, { deepThink: !!(options && options.deepThink) });
+    const out = await llmConsult(content, fileText, { deepThink: options?.deepThink });
     if (out && out.text) { text = out.text; usedLlm = true; thinking = out.reasoning || ''; deepUsed = !!out.deep; }
   }
   const baseText = legal.consultAnswer(content, files);
@@ -961,7 +908,7 @@ async function handleAction(kind, user, body, { review, manualReview, context })
       const llm = await LLM.complete([
         { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('contract') },
         { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${rules.mask(clause).slice(0, 1500)}\n\n问题：${question || '该条款有什么风险，应如何修改？'}` },
-      ], { timeout: 25000 });
+      ], { tier: 'main', deepThink: body.options?.deepThink ?? body.deepThink, maxTokens: 3072 });
       if (llm) text = review(llm, answer, clause);
       logLlmCall(user.id, 'contract_qa', 'main', Date.now() - t0, !!llm, !llm);
     }

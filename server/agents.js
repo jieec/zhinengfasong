@@ -50,70 +50,70 @@ module.exports = function createAgents(deps) {
   const AGENTS = [
     {
       id: 'router', code: 'RouterAgent', name: '路由 Agent', role: 'supervisor', modelTier: 'small',
-      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-v4-flash（最快档，非思考 JSON；备选 glm-5.3-flashx / qwen-turbo）',
+      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-flash（最快档，非思考 JSON；备选 glm-5.3-flashx / qwen-turbo）',
       desc: '识别用户意图与关键槽位，由 Supervisor 生成多专家任务计划并分发，记录整条协作链路。',
       tools: ['规则意图识别', '小模型意图分类（可选）', '任务规划（Supervisor）'],
       system: '你是法律任务路由器与调度 Supervisor，负责识别意图并把任务拆解给最合适的专家 Agent。',
     },
     {
       id: 'review', code: 'ReviewAgent', name: '合规校验 Agent', role: 'supervisor', modelTier: 'small',
-      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-v4-flash（非思考，输出 JSON）',
+      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-flash（非思考，输出 JSON）',
       desc: '“辩论—校验”机制中的校验方：核对核算金额是否保留、法条引用与免责声明；发现问题向专家提出异议并要求修订；标的额 ≥ 50 万元触发人工复核标记。',
       tools: ['金额一致性检查', '法条引用检查', '免责声明补全', '小模型质检（可选）', '高风险人工复核触发'],
       system: '你是法律内容质检专家，只负责挑错：核对金额、日期、法条引用与免责声明，输出 JSON：{"pass":true/false,"issues":["..."]}，不要改写正文。',
     },
     {
       id: 'consult', code: 'ConsultAgent', name: '法律咨询 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（深度思考时启用 thinking；法律垂类优先智谱 GLM-5.4 / GLM-Legal）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（深度思考时升级 deepseek-v4-pro）',
       desc: '覆盖 7 大法律主题，检索知识库与内置法条要点，由主模型生成结构化回答（支持深度思考），失败回退规则引擎。',
       tools: ['知识库检索', 'llm.main', 'llm.reasoning（深度思考）', '规则兜底'],
       system: '你是资深中国法律咨询专家，回答要结论先行、法条准确、步骤可执行，并提示风险与免责声明。',
     },
     {
       id: 'collection', code: 'CollectionAgent', name: '催款 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（核算走规则不出模型，仅文案由主模型生成）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（核算走规则不出模型，仅文案由主模型生成）',
       desc: '抽取合同/发票/转账记录关键事实，核算逾期利息与违约金，执行「提醒 → 催款函 → 律师函 → 立案」阶梯式催款，支持邮件 + AI 外呼双轨跟进与录音入证据链。',
       tools: ['金额/日期抽取', '逾期利息与违约金计算（规则）', '阶梯式催款状态机', '文书生成', '邮件送达（模拟）', 'AI 外呼（模拟）', '证据链'],
       system: '你是债权催收专家，擅长把核算结果转化为合规、可执行的催收方案（提醒—催款函—律师函—立案），措辞专业克制，不威胁、不骚扰。',
     },
     {
       id: 'negocollect', code: 'NegotiationInfoCollectAgent', name: '谈判信息收集 Agent', role: 'expert', modelTier: 'small',
-      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-v4-flash（槽位抽取/追问）',
+      modelEnv: 'LLM_MODEL_SMALL', modelHint: 'deepseek-flash（槽位抽取/追问）',
       desc: '沟通前多轮信息收集：自动排除材料中已明确的字段，仅追问缺失项（对方姓名、职务、电话、态度、诉求、底线），为谈判大纲准备结构化参数。',
       tools: ['已填字段识别', '缺失项追问', '结构化槽位抽取'],
       system: '你是电话谈判前的信息收集助手，只做槽位补全与追问，不生成谈判策略，不编造对方姓名或电话。',
     },
     {
       id: 'negotiation', code: 'NegotiationAgent', name: '谈判 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（大纲推理，可深度思考；事实/底线走规则校验）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（大纲推理，可深度思考；事实/底线走规则校验）',
       desc: '生成《谈判大纲》（身份信息/事实陈述/法律依据/沟通诉求/协商底线），“内容 + 联系方式”双重校验后按结构化参数发起 AI 外呼，分析录音转写生成纪要，并输出后续建议（律师函或书面协议）。',
       tools: ['大纲生成', '双重校验', 'AI 外呼（模拟）', '通话转写分析', '纪要入证据链', '还款协议生成'],
       system: '你是电话谈判专家，负责制定谈判目标、底线、让步阶梯与应对话术，所有金额与期限必须与案件事实一致。',
     },
     {
       id: 'letter', code: 'LawyerLetterAgent', name: '律师函 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-v4-pro（低温 0.2；律所审核前仅作草稿）',
+      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-flash（律所审核前仅作草稿）',
       desc: '起草律师函，模拟合作律所电子签章（扣减套餐盖章额度）、发送记录与哈希存证。',
       tools: ['律师函起草', '电子签章（模拟）', '送达存证'],
       system: '你是律师函起草专家，行文须符合中国律师函惯例：事实清楚、法条准确、诉求明确、期限确定，不得夸大或虚构。',
     },
     {
       id: 'contract', code: 'ContractReviewAgent', name: '合同审查 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-v4-pro（规则先审，模型补分析；复杂条款可深度思考）',
+      modelEnv: 'LLM_MODEL_MAIN / LLM_MODEL_REASONING', modelHint: 'deepseek-flash（规则先审，模型补分析；复杂条款可深度思考）',
       desc: '按甲方/乙方立场识别 10 类风险条款，输出风险评分、审查报告与修订版合同，并支持圈选条款问答。',
       tools: ['条款切分', '风险规则库（规则）', '修订版生成', '条款问答（主模型）'],
       system: '你是合同审查专家，站在指定立场识别风险条款，给出可落地的修改建议与法律依据。',
     },
     {
       id: 'filing', code: 'FilingAgent', name: '立案 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-v4-pro（起诉状文案；预审走规则）',
+      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-flash（起诉状文案；预审走规则）',
       desc: '生成民事起诉状、证据目录（含证明目的与关联性），完成立案材料预审校验并模拟在线提交、返回回执。',
       tools: ['起诉状生成', '证据目录', '立案预审（规则）', '模拟提交'],
       system: '你是诉讼立案专家，熟悉民事起诉状格式与管辖规则，输出须符合法院立案材料要求。',
     },
     {
       id: 'labor', code: 'LaborAgent', name: '劳动用工 Agent', role: 'expert', modelTier: 'main',
-      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-v4-pro（说明文案；测算走规则）',
+      modelEnv: 'LLM_MODEL_MAIN', modelHint: 'deepseek-flash（说明文案；测算走规则）',
       desc: '按 N / N+1 / 2N 规则测算经济补偿，并可生成劳动仲裁申请书。',
       tools: ['补偿金测算（规则）', '仲裁申请书'],
       system: '你是劳动用工专家，熟悉劳动合同法与经济补偿计算规则，测算结果必须与规则引擎一致。',
@@ -226,7 +226,7 @@ module.exports = function createAgents(deps) {
     try {
       const raw = await LLM.complete(
         [{ role: 'system', content: sys }, { role: 'user', content: rules.mask(content).slice(0, 800) }],
-        { model: LLM.smallModel, temperature: 0, maxTokens: 60, timeout: 12000 }
+        { tier: 'small', maxTokens: 60, timeout: 12000 }
       );
       if (raw) {
         const m = raw.match(/\{[\s\S]*\}/);
@@ -281,7 +281,7 @@ module.exports = function createAgents(deps) {
     try {
       const raw = await LLM.complete(
         [{ role: 'system', content: sys }, { role: 'user', content: `任务类型：${INTENT_LABEL[intent] || intent}\n草稿：\n${String(draft || '').slice(0, 3500)}` }],
-        { model: LLM.smallModel, temperature: 0, maxTokens: 180, timeout: 10000 }
+        { tier: 'small', maxTokens: 180, timeout: 10000 }
       );
       if (raw) {
         const m = raw.match(/\{[\s\S]*\}/);
@@ -297,8 +297,8 @@ module.exports = function createAgents(deps) {
   async function expertGenerate(user, agent, ctx) {
     if (!LLM || !LLM.enabled()) return null;
     const t0 = Date.now();
-    const useReason = !!ctx.deepThink && ['consult', 'collection', 'contract', 'negotiation'].includes(agent.id);
-    const model = useReason ? LLM.reasoningModel : (agent.modelTier === 'small' ? LLM.smallModel : LLM.mainModel);
+    const useReason = ctx.deepThink === true;
+    const tier = useReason ? 'reasoning' : 'main';
     const sys = agent.system + '\n输出中文 Markdown。';
     const prompt = [
       `用户原始输入：${rules.mask(ctx.content).slice(0, 1200)}`,
@@ -311,17 +311,16 @@ module.exports = function createAgents(deps) {
     ].filter(Boolean).join('\n\n');
     const out = await LLM.completeFull(
       [{ role: 'system', content: sys }, { role: 'user', content: rules.mask(prompt) }],
-      { model, temperature: 0.2, maxTokens: 1500, timeout: useReason ? 90000 : 45000, thinking: useReason }
+      { tier, deepThink: ctx.deepThink, maxTokens: useReason ? 6144 : 4096 }
     );
     const ok = !!(out && out.content);
-    logLlm(user.id, agent.id, useReason ? 'reasoning' : agent.modelTier, Date.now() - t0, ok, !ok);
+    logLlm(user.id, agent.id, tier, Date.now() - t0, ok, !ok);
     if (!ok) return null;
     return { text: out.content, reasoning: out.reasoning || '', model: out.model, deep: useReason };
   }
 
   /* ---------- 单条消息：路由 → 规划 → 专家执行 → 复核 → 修订/定稿 ---------- */
   async function runMessage({ user, conv, content, files = [], options = {}, kbIds = [] }) {
-    const deepThink = !!options.deepThink;
     const trace = [];
     const routed = await route(user, content, files);
     const intent = routed.intent;
@@ -395,7 +394,8 @@ module.exports = function createAgents(deps) {
 
     // 接入模型时：专家 Agent 用模型生成面向用户的专业回复（咨询已在 buildConsultResponse 内完成）
     const isConsult = agentId === 'consult';
-    const substantive = isConsult || intent === 'collection' || (intent === 'contract' && resp.taskId);
+    const deepThink = resp.manualReview ? true : options.deepThink;
+    const substantive = intent === 'collection' || (intent === 'contract' && resp.taskId);
     if (!isConsult && substantive && LLM && LLM.enabled()) {
       const g = await expertGenerate(user, agent, { content, baseText: ruleText, kbHits, deepThink });
       if (g && g.text) {
@@ -413,23 +413,28 @@ module.exports = function createAgents(deps) {
     });
 
     const source = isConsult || intent === 'contract' ? rules.mask(content) : '';
-    let approved = checkDraft(trace, resp.text, ruleText, source);
-    let revise = [];
-    if (usedLlm && !approved) {
-      revise = ['R-005 严格保留核算金额与日期，不增加未核实数字'];
-    } else if (usedLlm && approved) {
-      const start = Date.now();
-      const extra = await llmReview(user, approved, resp.intent);
-      if (extra && (!extra.pass || extra.issues.length)) {
-        revise = extra.issues.length ? extra.issues : ['模型质检未通过'];
-        reviewStep(trace, '补充质检异议', revise.join('；'), 'llm', Date.now() - start);
+    // 初稿和一次修订均未通过时，最多再用推理档重试一次。每份候选稿都要重新过规则。
+    let approved;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      approved = checkDraft(trace, resp.text, ruleText, source);
+      if (!usedLlm) break;
+      let issues = ['R-005 严格保留核算金额与日期，不增加未核实数字'];
+      if (approved) {
+        const start = Date.now();
+        const extra = await llmReview(user, approved, resp.intent);
+        if (!extra || (extra.pass && !extra.issues.length)) break;
+        issues = extra.issues.length ? extra.issues : ['模型质检未通过'];
+        reviewStep(trace, '补充质检异议', issues.join('；'), 'llm', Date.now() - start);
         approved = null;
       }
-    }
-    if (!approved && revise.length && !isConsult) {
-      const revision = await expertGenerate(user, agent, { content, baseText: ruleText, issues: revise, deepThink: false });
-      if (revision) approved = checkDraft(trace, revision.text, ruleText, source);
-      thinking = '';
+      if (attempt === 2 || !LLM?.enabled()) break;
+      if (attempt === 1) reviewStep(trace, '推理档重试', '连续两次复核失败，使用推理档重试一次');
+      const revision = await expertGenerate(user, agent, {
+        content, baseText: ruleText, issues, deepThink: attempt === 1 ? true : deepThink,
+      });
+      if (!revision) break;
+      resp.text = revision.text;
+      thinking = revision.reasoning || '';
     }
     if (!approved) {
       thinking = '';
@@ -490,5 +495,5 @@ module.exports = function createAgents(deps) {
     return AGENTS.map((a) => Object.assign({}, a));
   }
 
-  return { list, get: (id) => AGENT_MAP[id] || null, runMessage, runAction, saveRun, kbSearch, AGENTS, PLANS };
+  return { route, list, get: (id) => AGENT_MAP[id] || null, runMessage, runAction, saveRun, kbSearch, AGENTS, PLANS };
 };
