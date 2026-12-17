@@ -46,6 +46,8 @@ watch(() => props.message.meta && props.message.meta.cards, (cards) => {
 
 const cards = () => (props.message.meta && props.message.meta.cards) || [];
 const extraActions = (c) => (c.actions || []).filter((b) => b.action !== 'preview_doc' && b.action !== 'download_doc');
+// 只读取服务端提供的档位和推荐语，不在前端重新决策。
+const recommended = () => props.message.content?.match(/推荐 ([ABC])，/)?.[1];
 const html = () => renderMd(props.message.content || '');
 
 function toggleMs(card, field, opt) {
@@ -169,7 +171,7 @@ async function copy() {
       </div>
     </template>
     <template v-else>
-      <div class="avatar"><img src="/brand/mascot.png" alt="智数" /></div>
+      <div class="avatar"><img src="../assets/reader.svg" alt="智数" /></div>
       <div class="body">
         <div class="name">智数 AI 律师</div>
         <div v-if="trace().length" class="agent-trace">
@@ -178,7 +180,7 @@ async function copy() {
             <span v-if="i" class="at-arrow">→</span>
             <span class="at-chip" :class="'ag-' + c.agent" :title="c.code || c.agent">{{ c.name }}</span>
           </template>
-          <button class="at-toggle" @click="showTrace = !showTrace">{{ showTrace ? '收起分析摘要' : '分析摘要' }}</button>
+          <button class="at-toggle" :aria-expanded="showTrace" @click="showTrace = !showTrace">{{ showTrace ? '收起分析摘要' : '分析摘要' }}<Icon name="down" :size="13" /></button>
         </div>
         <div v-if="showTrace" class="agent-steps">
           <div v-for="(s, i) in trace()" :key="i" class="agent-step">
@@ -199,7 +201,7 @@ async function copy() {
             <!-- 交付物卡片 -->
             <div v-if="c.type === 'deliverable'" class="card">
               <div class="deliverable">
-                <div class="doc-ico"><Icon name="file" :size="19" /></div>
+                <button class="doc-ico" :aria-label="'预览' + c.title" @click="ui.openDoc(c.docId)"><Icon name="file" :size="19" /></button>
                 <div class="grow">
                   <div class="title">
                     {{ c.title }}
@@ -211,8 +213,13 @@ async function copy() {
                 </div>
                 <div class="card-actions" style="margin-top: 0">
                   <button class="btn outline sm" @click="ui.openDoc(c.docId)">预览</button>
-                  <button class="btn primary sm" @click="ui.downloadDoc(c.docId, c.title)"><Icon name="download" :size="13" /> Word</button>
+                  <button class="btn primary sm" @click="ui.downloadDoc(c.docId, c.title)"><Icon name="download" :size="13" /> 下载 Word</button>
                 </div>
+              </div>
+              <div v-if="c.docType === '外呼录音转写'" class="playback">
+                <button type="button" disabled aria-label="模拟记录没有可播放音频"><Icon name="play" :size="15" /></button>
+                <span class="track" aria-hidden="true"></span>
+                <span>模拟通话 · 暂无音频</span>
               </div>
               <div v-if="extraActions(c).length" class="card-actions">
                 <button v-for="(b, i) in extraActions(c)" :key="i" class="btn ghost sm" @click="onButton(b)">{{ b.label }}</button>
@@ -281,15 +288,17 @@ async function copy() {
             <!-- 动作卡片 -->
             <div v-else-if="c.type === 'actions'" class="card">
               <div class="card-head"><Icon name="sparkle" :size="16" style="color: #0a9e95" /> {{ c.title }}</div>
-              <div class="card-actions">
-                <button v-for="(b, i) in c.buttons || []" :key="i" class="btn outline" @click="onButton(b)">{{ b.label }} <Icon name="right" :size="13" /></button>
+              <div class="card-actions" :class="{ 'plan-list': c.buttons?.some(b => b.plan) }">
+                <button v-for="(b, i) in c.buttons || []" :key="i" class="btn outline" :data-tier="b.plan"
+                  :class="{ 'plan-choice': b.plan, preferred: b.plan && b.plan === recommended() }"
+                  @click="onButton(b)">{{ b.label }} <Icon name="right" :size="13" /></button>
               </div>
             </div>
 
             <!-- 步骤卡片 -->
             <div v-else-if="c.type === 'steps'" class="card">
               <div class="card-head"><Icon name="check_circle" :size="16" style="color: #0a9e95" /> {{ c.title }}</div>
-              <div class="steps-list">
+              <div class="steps-list" :class="{ broadcast: c.title?.includes('模拟执行记录') }">
                 <div v-for="(s, i) in c.steps || []" :key="i" class="step-item" :class="s.status || 'done'">
                   <span class="dot">{{ s.status === 'pending' ? '' : s.status === 'active' ? '●' : '✓' }}</span>{{ s.label }}
                 </div>

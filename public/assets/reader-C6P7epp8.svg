@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 500" fill="none">
+  <defs>
+    <radialGradient id="ceramic" cx=".36" cy=".22" r=".79">
+      <stop stop-color="#fff"/><stop offset=".5" stop-color="#f8ffff"/><stop offset=".77" stop-color="#d4f2f5"/><stop offset=".94" stop-color="#9bcad7"/><stop offset="1" stop-color="#d9fcff"/>
+    </radialGradient>
+    <linearGradient id="glass" x2=".75" y2="1">
+      <stop stop-color="#49627b"/><stop offset=".42" stop-color="#1c334c"/><stop offset=".83" stop-color="#102440"/><stop offset="1" stop-color="#386080"/>
+    </linearGradient>
+    <linearGradient id="edge" x1=".3" y1="0" x2=".5" y2="1">
+      <stop stop-color="#779cad"/><stop offset=".5" stop-color="#f1fffe"/><stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0" y1=".1" x2=".9" y2=".9">
+      <stop stop-color="#99ffec"/><stop offset=".35" stop-color="#23dfc8"/><stop offset=".7" stop-color="#00b6a9"/><stop offset="1" stop-color="#068496"/>
+    </linearGradient>
+    <linearGradient id="cover" x2="1" y2=".75">
+      <stop stop-color="#13c6b6"/><stop offset=".72" stop-color="#008b89"/><stop offset="1" stop-color="#00596b"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".72" y2="1">
+      <stop stop-color="#fffac6"/><stop offset=".46" stop-color="#ffdc6b"/><stop offset="1" stop-color="#ff9b30"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#51fbe8" stop-opacity=".83"/><stop offset="1" stop-color="#22edd1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orbit">
+      <stop stop-color="#5bddcb" stop-opacity=".55"/><stop offset="1" stop-color="#c1fff0" stop-opacity=".12"/>
+    </radialGradient>
+    <filter id="blur" x="-60%" y="-120%" width="220%" height="340%"><feGaussianBlur stdDeviation="10"/></filter>
+    <filter id="lit" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="4"/></filter>
+    <path id="star" d="M0-21C3-6 5-4 18 0 5 4 3 6 0 21-3 6-5 4-18 0-5-4-3-6 0-21Z"/>
+    <g id="eye">
+      <path d="M-12 6Q0-20 12 6" stroke="#00ffdf" stroke-width="10" stroke-linecap="round" filter="url(#lit)"/>
+      <path d="M-12 6Q0-20 12 6" stroke="#78fff6" stroke-width="8" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <!-- Elliptical rings under the floating reader -->
+  <circle cx="237" cy="239" r="190" fill="url(#orbit)"/>
+  <g stroke="white" stroke-width="1.6">
+    <ellipse cx="232" cy="445" rx="155" ry="31" fill="url(#orbit)"/>
+    <ellipse cx="232" cy="443" rx="122" ry="21" fill="#e8fffc" opacity=".65"/>
+    <path d="M98 335C-66 364 159 179 338 153Q474 133 353 224" stroke-dasharray="6 7"/>
+  </g>
+  <ellipse cx="229" cy="438" rx="85" ry="9" fill="#378e9f" opacity=".42" filter="url(#blur)"/>
+  <use href="#star" transform="translate(86 122) rotate(-11) scale(1.12)" fill="url(#gold)"/>
+  <use href="#star" transform="translate(63 153) scale(.51)" fill="url(#teal)"/>
+  <use href="#star" transform="translate(363 341) scale(.75)" fill="url(#gold)"/>
+  <use href="#star" transform="translate(384 311) scale(.43)" fill="url(#teal)"/>
+  <circle cx="87" cy="371" r="9" fill="url(#teal)"/>
+  <circle cx="369" cy="177" r="6" fill="url(#gold)"/>
+  <!-- Floating speech bubble -->
+  <g transform="translate(326 76) rotate(11)">
+    <path d="M-3 21a25 25 0 0 1 25-25h28a25 25 0 0 1 0 50H31L13 58l1-13Q-3 40-3 21" fill="url(#teal)" stroke="#92fff0" stroke-width="2"/>
+    <g fill="#fff"><circle cx="18" cy="21" r="4"/><circle cx="36" cy="21" r="4"/><circle cx="54" cy="21" r="4"/></g>
+  </g>
+  <!-- Body, feet and collar -->
+  <g transform="rotate(6 225 312)">
+    <ellipse cx="182" cy="377" rx="30" ry="39" fill="url(#ceramic)" transform="rotate(28 182 377)"/>
+    <ellipse cx="263" cy="375" rx="29" ry="35" fill="url(#ceramic)" transform="rotate(-22 263 375)"/>
+    <path d="M226 232c-55 0-91 35-83 95 6 45 43 65 83 65s76-20 83-65c8-60-28-95-83-95" fill="url(#ceramic)"/>
+    <path d="M160 258Q226 310 292 258l-20-14H180Z" fill="url(#cover)"/>
+    <path d="M202 266l24 40 23-40" fill="url(#gold)"/>
+  </g>
+  <!-- Pearl shell with an inset smoked glass face -->
+  <g transform="rotate(-7 223 193)">
+    <path d="M223 105Q224 81 242 63" stroke="#6bafb8" stroke-width="8" stroke-linecap="round"/>
+    <circle cx="244" cy="57" r="17" fill="url(#teal)"/><ellipse cx="239" cy="50" rx="6" ry="4" fill="white" opacity=".74"/>
+    <rect x="91" y="161" width="44" height="73" rx="22" fill="url(#teal)"/>
+    <path d="M103 192C103 122 155 91 223 91S345 119 345 192c0 68-45 91-122 91s-120-23-120-91Z" fill="url(#ceramic)" stroke="#ebfffc" stroke-width="2"/>
+    <path d="M132 142Q166 97 237 101" stroke="white" stroke-width="6" stroke-linecap="round"/>
+    <path d="M119 197c0-48 32-65 92-65 58 0 95 20 95 65 0 42-37 59-95 59-60 0-92-17-92-59Z" fill="url(#glass)" stroke="url(#edge)" stroke-width="6"/>
+    <path d="M130 187q5-47 79-47l-33 46q-24-3-46 1" fill="white" opacity=".09"/>
+    <use href="#eye" x="171" y="193"/><use href="#eye" x="250" y="193"/>
+    <path d="M198 215q13 15 26 0" stroke="#90fff8" stroke-width="5" stroke-linecap="round"/>
+    <g fill="#ffad9c" opacity=".9"><ellipse cx="151" cy="213" rx="10" ry="5"/><ellipse cx="270" cy="213" rx="10" ry="5"/></g>
+    <rect x="320" y="159" width="45" height="77" rx="22" fill="url(#teal)" stroke="#dcfffc" stroke-width="3"/>
+    <ellipse cx="349" cy="197" rx="13" ry="27" fill="#008690"/><ellipse cx="351" cy="197" rx="9" ry="20" fill="url(#teal)"/>
+  </g>
+  <!-- Open code book -->
+  <g transform="rotate(5 209 322)">
+    <path d="M125 273Q167 274 205 299Q247 273 290 272L282 348Q239 350 204 370Q165 348 129 344Z" stroke="#007e7d" stroke-width="5" fill="white"/>
+    <path d="M124 277Q165 279 205 301Q241 277 290 276L286 290L205 318L128 293Z" fill="#e1fffd" stroke="#8bc6c5" stroke-width="1.5"/>
+    <path d="M114 284Q155 284 204 307L204 381Q158 357 121 356Z" fill="url(#cover)" stroke="#007986" stroke-linejoin="round" stroke-width="4"/>
+    <path d="M298 283Q251 285 204 307V381Q249 358 291 355Z" fill="url(#teal)" stroke="#028387" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M202 308v69m-75-84 60 17m-59 36 59 17" stroke="#c4fff3" stroke-width="2" opacity=".8"/>
+    <path d="M249 306v34m-20-21 40-10m-33 35 27-7m-35-3 7-16 7 13m14-4 7-16 7 13" stroke="#fff6ba" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M226 334l18-5c-1 9-14 12-18 5m28-7 18-5c-1 9-14 12-18 5" fill="#ffe490"/>
+    <path d="M149 356v24l8-4 8 9v-23" fill="url(#gold)"/>
+  </g>
+  <ellipse cx="126" cy="314" rx="25" ry="31" transform="rotate(-22 126 314)" fill="url(#ceramic)"/>
+  <ellipse cx="295" cy="330" rx="26" ry="32" transform="rotate(30 295 330)" fill="url(#ceramic)"/>
+  <use href="#star" transform="translate(90 256) scale(.6)" fill="#fff"/>
+</svg>

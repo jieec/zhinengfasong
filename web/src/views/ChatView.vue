@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useChatStore } from '../stores/chat';
 import { useUserStore } from '../stores/user';
@@ -20,12 +20,27 @@ const bannerIdx = ref(0);
 const capSetB = ref(false);
 const activeScene = ref('推荐');
 let bannerTimer = null;
+const paused = ref(false);
+const stopped = ref(false);
+const sceneIcons = ['sparkle', 'wallet', 'briefcase', 'file', 'scale', 'heart'];
+// 仅替换轮播展示文案，继续使用原有的提问和页面跳转入口。
+const bannerCopy = {
+  bn_guide: { title: '开启你的智数之旅', subtitle: '新手指南 · 了解成长任务与权益', cta: '进入成长中心', symbol: 'gift', link: '/growth' },
+  bn_contract: { title: '落笔之前，读懂合同', subtitle: '查看风险条款和修改建议', cta: '体验合同审查', symbol: 'file' },
+  bn_collect: { title: '把欠款的来龙去脉理清', subtitle: '从凭证核对到拟写催款函', cta: '体验智能催款', symbol: 'wallet' },
+};
+const slide = computed(() => {
+  const item = banners.value[bannerIdx.value];
+  return { symbol: 'book', ...item, ...bannerCopy[item?.id] };
+});
+onUnmounted(() => clearInterval(bannerTimer));
+
 
 const CAP_A = [
-  { icon: 'file', title: '智能合同审查', prompt: '请帮站在甲方的立场下，审查下这份合同，提炼出核心风险点，并返回修订版word文件。', desc: '请帮站在甲方的立场下，审查下这份合同，提炼出核心风险点，并返回修订版word文件。' },
-  { icon: 'gavel', title: 'AI全流程线上立案', prompt: '对方拖欠我司货款一直不付，请帮我在人民法院在线服务网上线上立案。', desc: '对方拖欠我司货款一直不付，请帮我在人民法院在线服务网上线上立案。' },
-  { icon: 'stamp', title: '盖章版律师函', prompt: '对方公司侵犯我司商标权，请起草一份律师函。', desc: '对方公司的微信公众号名称，侵犯我司商标权，请起草一份律师函。' },
-  { icon: 'phone', title: '电话沟通谈判', prompt: '公司裁员，员工不同意补偿方案，并威胁要仲裁，请定制谈判策略，并和对方电话沟通。', desc: '公司裁员，员工不同意补偿方案，并威胁要仲裁，请定制谈判策略，并和对方电话沟通。' },
+  { icon: 'file', title: '智能合同审查', prompt: '请帮站在甲方的立场下，审查下这份合同，提炼出核心风险点，并返回修订版word文件。', desc: '我是甲方，能帮我找出合同风险，整理一份修订稿吗？' },
+  { icon: 'gavel', title: '线上立案准备', prompt: '对方拖欠我司货款一直不付，请帮我在人民法院在线服务网上线上立案。', desc: '客户一直没有付清货款，网上立案要准备哪些材料？' },
+  { icon: 'stamp', title: '律师函起草', prompt: '对方公司侵犯我司商标权，请起草一份律师函。', desc: '对方未经许可使用我司商标，能帮我拟一封律师函吗？' },
+  { icon: 'phone', title: '电话沟通谈判', prompt: '公司裁员，员工不同意补偿方案，并威胁要仲裁，请定制谈判策略，并和对方电话沟通。', desc: '员工对补偿方案有异议，沟通时该怎么谈？' },
 ];
 const CAP_B = [
   { icon: 'stamp', title: '发送催款函件', prompt: '请以我司法务的身份，给对方公司邮箱发送一个催款函，并电话通知对方尽快付清货款。', desc: '请以我司法务的身份，给对方公司邮箱发送一个催款函，并电话通知对方尽快付清货款。' },
@@ -77,7 +92,7 @@ const scrollEl = ref(null);
 async function loadHome() {
   try { const r = await api.get('/carousel_banners/home'); banners.value = r.banners || []; } catch (_) { banners.value = []; }
   clearInterval(bannerTimer);
-  bannerTimer = setInterval(() => { if (banners.value.length) bannerIdx.value = (bannerIdx.value + 1) % banners.value.length; }, 4500);
+  bannerTimer = setInterval(() => { if (!paused.value && !stopped.value && banners.value.length) bannerIdx.value = (bannerIdx.value + 1) % banners.value.length; }, 4500);
 }
 function onBanner(b) {
   if (b.prompt) return startPrompt(b.prompt);
@@ -121,7 +136,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell workspace" :class="{ welcome: isHome }">
     <SideBar />
     <div class="main-wrap">
       <TopNav />
@@ -129,44 +144,51 @@ onMounted(async () => {
       <div v-if="isHome" class="home-area">
         <div class="home-inner">
           <div class="hero-row">
-            <div>
-              <div class="hero-title">Hi，我是<span class="grad">智数</span></div>
-              <div class="hero-sub">真实任务一站交付</div>
-            </div>
-            <div v-if="banners.length" class="banner-wrap">
-              <div class="banner" @click="onBanner(banners[bannerIdx])">
-                <div>
-                  <div class="bt">{{ banners[bannerIdx].title }}</div>
-                  <div class="bs">{{ banners[bannerIdx].subtitle }}</div>
-                  <span class="go">{{ banners[bannerIdx].cta }}</span>
-                </div>
-                <div class="ring"><Icon name="right" :size="18" /></div>
+            <h1 class="hero-title">
+              你好，我是<span class="grad">智数</span><Icon name="sparkle" :size="31" />
+              <span class="hero-sub">今天想解决什么法律问题？</span>
+            </h1>
+            <div v-if="banners.length" class="banner-wrap" aria-label="功能轮播" aria-roledescription="轮播">
+              <button class="banner" :key="slide.id" :class="slide.id"
+                @click="onBanner(slide)" @mouseenter="paused = true" @mouseleave="paused = false">
+                <span class="banner-copy">
+                  <span class="bt">{{ slide.title }}</span>
+                  <span class="bs">{{ slide.subtitle }}</span>
+                  <span class="go">{{ slide.cta }} <Icon name="right" :size="14" /></span>
+                </span>
+                <span class="banner-art" aria-hidden="true"><Icon :name="slide.symbol" :size="32" /></span>
+              </button>
+              <div class="dots">
+                <button v-for="(b, i) in banners" :key="b.id" :class="{ on: i === bannerIdx }" :aria-label="'切换到第' + (i + 1) + '张'"
+                  :aria-pressed="i === bannerIdx" @click="bannerIdx = i"></button>
+                <button class="pause" :aria-label="stopped ? '继续轮播' : '暂停轮播'" @click="stopped = !stopped">
+                  <Icon :name="stopped ? 'play' : 'pause'" :size="12" />
+                </button>
               </div>
-              <div class="dots"><i v-for="(b, i) in banners" :key="b.id" :class="{ on: i === bannerIdx }"></i></div>
             </div>
+            <div v-else class="banner-wrap skeleton" aria-label="正在载入功能介绍"></div>
           </div>
-
+          <img class="home-mascot" src="../assets/reader.svg" alt="" />
           <div class="cap-grid">
-            <div v-for="c in cards" :key="c.title" class="cap-card" @click="startPrompt(c.prompt)">
-              <div class="cap-icon"><Icon :name="c.icon" :size="19" /></div>
-              <div>
-                <h4>{{ c.title }}</h4>
-                <p>{{ c.desc }}</p>
-              </div>
-            </div>
+            <button v-for="c in cards" :key="c.title" class="cap-card" @click="startPrompt(c.prompt)">
+              <span class="cap-icon"><Icon :name="c.icon" :size="27" /></span>
+              <span class="cap-copy"><strong>{{ c.title }}</strong><span>{{ c.desc }}</span></span>
+              <Icon class="cap-next" name="chevron" :size="16" />
+            </button>
           </div>
-
-          <div class="scene-row">
-            <span class="lab">推荐</span>
-            <button v-for="s in SCENES" :key="s" class="chip" :class="{ on: activeScene === s }" @click="activeScene = s">{{ s }}</button>
-          </div>
+          <nav class="scene-row" aria-label="常用法律问题">
+            <button v-for="(s, i) in SCENES" :key="s" class="chip" :class="{ on: activeScene === s }"
+              :aria-pressed="activeScene === s" @click="activeScene = s">
+              <Icon :name="sceneIcons[i]" :size="17" />{{ s }}
+            </button>
+          </nav>
         </div>
-        <img class="home-mascot" src="/brand/mascot.png" alt="" />
       </div>
 
       <!-- 对话 -->
       <div v-else ref="scrollEl" class="chat-area">
         <div class="chat-inner">
+          <div v-if="!chat.messages.length" class="skeleton thread-skeleton" aria-label="正在载入对话"></div>
           <MessageItem v-for="m in chat.messages" :key="m.id" :message="m" />
         </div>
       </div>
@@ -174,17 +196,11 @@ onMounted(async () => {
       <div class="composer-zone" :class="{ floating: isHome }">
         <Composer />
         <div v-if="isHome" class="home-foot">
-          内容由 AI 生成，请仔细甄别 · <a href="#/settings">用户协议</a> | <a href="#/settings">隐私政策</a> | 由智数科技提供技术支持
+          AI 生成内容仅供参考，重要事项请咨询专业律师 <span>·</span> <router-link to="/settings">协议与隐私</router-link>
         </div>
       </div>
     </div>
   </div>
 </template>
 
-<style scoped>
-@media (max-width: 1400px) {
-  .home-inner { padding-right: 290px; }
-  .banner-wrap { width: 320px; }
-  .home-mascot { width: 360px; }
-}
-</style>
+<style src="../styles/workspace.css"></style>

@@ -6,7 +6,7 @@ import { useUiStore } from '../stores/ui';
 import { uploadAttachment } from '../api/http';
 import Icon from './Icon.vue';
 
-const props = defineProps({ placeholder: { type: String, default: '输入法律问题，或上传相关材料' }, compact: { type: Boolean, default: false } });
+const props = defineProps({ placeholder: { type: String, default: '说说遇到的法律问题，或上传相关材料…' }, compact: { type: Boolean, default: false } });
 const chat = useChatStore();
 const user = useUserStore();
 const ui = useUiStore();
@@ -64,21 +64,21 @@ function removePending(id) { chat.pendingFiles = chat.pendingFiles.filter((f) =>
         <button @click="chat.pendingKb = chat.pendingKb.filter((x) => x.id !== k.id)"><Icon name="close" :size="11" /></button>
       </span>
     </div>
-    <textarea ref="ta" v-model="chat.draft" :placeholder="placeholder" rows="1" @input="autosize" @keydown="onKey" />
+    <textarea aria-label="输入法律问题" ref="ta" v-model="chat.draft" :placeholder="placeholder" rows="1" @input="autosize" @keydown="onKey" />
     <div class="composer-foot">
       <div class="composer-tools">
         <button class="round-btn" title="上传文件（支持 .docx / .txt / .md / .pdf）" :disabled="uploading" @click="pickFile">
-          <Icon name="plus" :size="18" />
+          <Icon name="clip" :size="19" />
         </button>
         <button class="think-toggle" :class="{ on: chat.deepThink }" title="深度思考：法律咨询与复杂条款启用推理模型（响应会稍慢）" @click="chat.deepThink = !chat.deepThink">
-          <span class="tt-dot"></span>深度思考
+          <Icon name="sparkle" :size="17" />深度思考
         </button>
         <input ref="fileInput" type="file" multiple accept=".docx,.doc,.txt,.md,.pdf,.png,.jpg,.jpeg" style="display: none" @change="onFiles" />
       </div>
       <div class="composer-tools">
         <button v-if="chat.streaming" class="round-btn stop" title="停止生成" @click="chat.stopStream()"><Icon name="stop" :size="16" /></button>
         <button v-else class="round-btn send" title="发送" :disabled="!chat.draft.trim() && !chat.pendingFiles.length && !chat.pendingKb.length" @click="send">
-          <Icon name="arrow" :size="17" />
+          <Icon name="up" :size="21" />
         </button>
       </div>
     </div>

@@ -2,6 +2,11 @@
 import { computed } from 'vue';
 const props = defineProps({ name: { type: String, required: true }, size: { type: [Number, String], default: 18 } });
 const P = {
+  heart: '<path d="M20 5a5.5 5.5 0 00-8 1 5.5 5.5 0 00-8 8l8 7 8-7a6 6 0 000-9Z"/>',
+  chevron: '<path d="m9 6 6 6-6 6"/>',
+  clip: '<path d="M21 11 12 20a6 6 0 1 1-8.5-8.5l9-9a4 4 0 1 1 5.7 5.7l-9 9a2 2 0 1 1-2.8-2.8L15 6"/>',
+  play: '<path d="m7 4 12 8-12 8Z" fill="currentColor"/>',
+  pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>',
   collapse: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   sparkle: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
   scale: '<path d="M12 3v18"/><path d="M5 7h14"/><path d="M7 7l-3 6a3 3 0 006 0L7 7z"/><path d="M17 7l-3 6a3 3 0 006 0l-3-6z"/><path d="M8 21h8"/>',
@@ -16,7 +21,7 @@ const P = {
   trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h6"/>',
-  gavel: '<path d="M14 4l6 6"/><path d="M11 7l6 6"/><path d="M9 9l6 6"/><path d="M4 20l8-8"/><path d="M3 20h8"/>',
+  gavel: '<path d="M3 9 12 3l9 6H3Zm3 3v6m6-6v6m6-6v6M3 21h18"/>',
   stamp: '<path d="M9 4h6l-1 6h-4z"/><path d="M5 14h14v4H5z"/><path d="M4 21h16"/>',
   phone: '<path d="M5 4h4l2 5-2.5 1.5a12 12 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z"/>',
   shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
