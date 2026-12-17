@@ -318,6 +318,7 @@ module.exports = function createAgents(deps) {
     const sys = agent.system + '\n输出中文 Markdown，保留规则结果和操作步骤。有复核意见时逐条修正后返回完整回复。';
     const grounding = agent.id === 'collection' ? [
       'metrics 是唯一允许的金额和日期清单。开头逐行照抄每个字段名和值，格式为“字段名：值”，逐字保留数字、单位和小数位。',
+      ...(input.reportOnly ? ['仅输出纯文本核算摘要，勿使用 Markdown，勿重复办理步骤、按钮、追问或文档正文。'] : []),
       '禁止新增金额、日期或自行推算费用。付款日期为待确认时只能写“约定付款日期：待确认”，不得推断日期或输出利息、违约金、减免金额，连零元也不要写。',
       '规则、阈值和修订意见仅供内部检查，不得复述规则编号、阈值或错误值。不要编造元数据。只输出面向用户的简短方案、待确认项及完整免责声明，限 500 字。',
     ].join('\n') : '';
@@ -346,7 +347,6 @@ module.exports = function createAgents(deps) {
     const intent = routed.intent;
     trace.push(routed.step);
     const agentId = INTENT_AGENT[intent] || 'consult';
-    const agent = AGENT_MAP[agentId];
     const tAgent = Date.now();
 
     // Supervisor 任务规划：多专家分工链
@@ -373,14 +373,14 @@ module.exports = function createAgents(deps) {
     const identity = { id: user.id };
     if (intent === 'contract') identity.plan_code = user.plan_code;
     const local = intent === 'contract' ? { attachments, ...slots }
-      : intent === 'collection' ? { message: content, attachments }
+      : ['collection', 'negotiation'].includes(intent) ? { message: content, attachments }
       : agentId === 'consult' ? { question: slots.question, fileNames: contextFiles }
       : { message: content };
     const task = { id: conv.id };
     let resp;
     try {
       if (intent === 'collection') {
-        resp = buildCollectionResponse(identity, task, local.message, local.attachments);
+        resp = buildCollectionResponse(identity, task, local.message, local.attachments, options);
       } else if (intent === 'contract') {
         resp = buildContractResponse(identity, task, '', local.attachments, { stance: local.stance, focus: local.focus });
       } else if (intent === 'lawyer_letter') {
@@ -388,7 +388,7 @@ module.exports = function createAgents(deps) {
       } else if (intent === 'filing') {
         resp = buildFilingForm(identity, task, local.message);
       } else if (intent === 'negotiation') {
-        resp = buildNegotiationForm(identity, task, local.message);
+        resp = buildNegotiationForm(identity, task, [local.message, ...local.attachments.map(a => a.text)].join('\n'));
       } else if (intent === 'labor') {
         resp = buildLaborForm(identity, task, local.message);
       } else {
@@ -401,6 +401,13 @@ module.exports = function createAgents(deps) {
     }
     resp.intent = resp.intent || intent;
 
+    return finishResponse({ user, conv, intent, agentId, local, trace, resp, tAgent, slots, content, options, kbHits });
+  }
+
+  // 事实确认后的催款报告沿用同一套生成、复核、修订与降级逻辑。
+  async function finishResponse({ user, conv, intent, agentId, local, trace, resp, tAgent,
+    slots = {}, content = '', options = {}, kbHits = [] }) {
+    const agent = AGENT_MAP[agentId];
     const ruleText = rules.mask(resp.baseText ?? resp.text);
     delete resp.baseText;
     let usedLlm = !!resp.usedLlm;
@@ -409,9 +416,11 @@ module.exports = function createAgents(deps) {
 
     const isConsult = agentId === 'consult';
     const deepThink = resp.manualReview ? true : options.deepThink;
-    const substantive = isConsult || intent === 'collection' || (intent === 'contract' && resp.taskId);
+    const substantive = isConsult || (intent === 'collection' && !resp.intakeOnly) || (intent === 'contract' && resp.taskId);
+    delete resp.intakeOnly;
     const input = { ...rules.maskPayload(slots), ruleResult: ruleText.slice(0, 4000) };
     if (resp.metrics) input.metrics = resp.metrics;
+    if (resp.reportOnly) input.reportOnly = true;
     delete resp.metrics;
     if (substantive && kbHits.length) input.knowledge = kbHits.map(h => h.snippet);
     const expert = { agent: agentId, code: agent.code, name: agent.name };
@@ -524,6 +533,7 @@ module.exports = function createAgents(deps) {
   }
 
   /* ---------- 动作：路由 Agent 分发 → 对应专家 Agent 执行 ---------- */
+  const activeReports = new Map();
   async function runAction(kind, user, body) {
     const t0 = Date.now();
     const agentId = ACTION_AGENT[kind] || 'consult';
@@ -531,16 +541,32 @@ module.exports = function createAgents(deps) {
     const trace = [
       { agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '动作分发', detail: kind, ms: 0, via: 'rule' },
     ];
-    const context = actionContext(kind, user, body);
+    let context = actionContext(kind, user, body);
     if (context.error) return { error: context.error, trace };
     const { manualReview, notice, stops } = rules.checkAction(kind, body.confirmed, context);
     if (notice && !stops.length) reviewStep(trace, '人工复核触发', notice);
     let out;
     if (stops.length) {
       reviewStep(trace, '规则拦截', stops.join('；'));
-      out = actionMessage(user, body, stops.join('；'), [], { manualReview, draft: true });
+      const cards = context.retryCard ? [context.retryCard] : [];
+      out = actionMessage(user, body, stops.join('；'), cards, { manualReview, draft: true });
     } else {
       const review = (draft, base, source) => checkDraft(trace, draft, rules.reviewFacts(rules.mask(base), rules.mask(source))) || rules.safeText(base);
+      if (kind === 'collection_remind' && context.report && LLM?.enabled()) {
+        const { task, data, report } = context;
+        if (!activeReports.has(task.id)) {
+          const job = finishResponse({ user, conv: { id: task.conv_id }, intent: 'collection', agentId,
+            local: { metrics: report.metrics }, trace: [], resp: report, tAgent: Date.now(),
+            options: { deepThink: data.deepThink } });
+          activeReports.set(task.id, job.finally(() => activeReports.delete(task.id)));
+        }
+        const response = await activeReports.get(task.id);
+        trace.push(...response.trace);
+        // 等待过程中可能已有相同请求完成。重新读取当前阶段，事务内按任务复用首次结果。
+        context = actionContext(kind, user, body);
+        if (context.error) return { error: context.error, trace };
+        context.reportText = response.text;
+      }
       out = await handleAction(kind, user, body, { review, manualReview, context });
       trace.push({
         agent: agentId, code: agent.code, name: agent.name, action: '执行动作',

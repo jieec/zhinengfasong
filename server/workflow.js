@@ -20,31 +20,26 @@ const shared = {
 };
 
 const readOnly = new Set(['workflow_review', 'negotiation_from_task', 'filing_from_task']);
-const trim = value => typeof value === 'string' ? value.trim() : '';
-const real = value => !!trim(value) && !/待确认|待填写|待补充|演示|^示例|^未提供$|^无$|^未知|^某某|^legal@debtor-demo\.com$|0200 0012 0920 0000 888/i.test(value);
-const emailOk = value => real(value) && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+const intake = require('./intake');
+const { trim, real, emailOk, cents, amount } = intake;
 const money = n => legal.fmtMoney(n) + ' 元';
-const cents = n => Math.round(Number(n) * 100);
-function amount(value) {
-  const s = String(value ?? '').trim();
-  return /^\d+(?:\.\d{1,2})?$/.test(s) && Number.isSafeInteger(cents(s)) ? Number(s) : NaN;
-}
 function requireStep(ok, message) {
   if (!ok) throw new WorkflowError(message);
 }
 class WorkflowError extends Error {}
-function missingFiling(f) {
-  return [
-    [real(f.plaintiff), '原告'], [real(f.defendant), '被告'], [real(f.cause), '案由'],
-    [amount(f.amount) > 0, '有效标的额'], [real(f.court) && /法院$/.test(f.court), '管辖法院'],
-    [real(f.facts), '事实与理由'], [legal.validDate(f.dueDate), '应付款日期'],
-    [f.materials === '已核对', '主体、证据及签章材料'], [f.authority === '已核对', '管辖及代理授权'],
-  ].filter(([ok]) => !ok).map(([, label]) => label);
+function filingIssues(f) {
+  const checks = {
+    plaintiff: [real(f.plaintiff), '原告'], defendant: [real(f.defendant), '被告'], cause: [real(f.cause), '案由'],
+    amount: [amount(f.amount) > 0, '有效标的额'], court: [real(f.court) && /法院$/.test(f.court), '管辖法院'],
+    facts: [real(f.facts), '事实与理由'], dueDate: [legal.validDate(f.dueDate), '应付款日期'],
+    materials: [f.materials === '已核对', '主体、证据及签章材料'], authority: [f.authority === '已核对', '管辖及代理授权'],
+  };
+  return Object.fromEntries(Object.entries(checks).filter(([, [ok]]) => !ok).map(([k, [, label]]) => [k, label]));
 }
 
 module.exports = function workflow(deps) {
   const { db, now, uid, sha256, quota, createTask, createDoc, addEvidence, actionMessage,
-    docCard, actionsCard, stepsCard, formCard, collectionSteps, buildFilingForm, buildNegotiationForm, callTranscriptDoc } = deps;
+    docCard, actionsCard, stepsCard, noteCard, formCard, collectionForm, collectionSteps, buildLawyerLetterForm, buildFilingForm, buildNegotiationForm, callTranscriptDoc } = deps;
   db.exec('CREATE TABLE IF NOT EXISTS workflow_results (key TEXT PRIMARY KEY, result TEXT NOT NULL, created_at TEXT NOT NULL)');
   function lookup(table, id, owner) {
     if (!id) return null;
@@ -56,6 +51,16 @@ module.exports = function workflow(deps) {
     if (!id) return false;
     const ticket = lookup('expert_reviews', id, userId);
     return ticket.status === 'approved' && !!ticket.result;
+  }
+  function collectionReport(d, taskId) {
+    const metrics = { '合同总额': money(d.total), '已付金额': money(d.paid), '尚欠本金': money(d.unpaid),
+      '约定付款日期': d.dueDate || '待确认' };
+    if (d.dueDate && d.overdueDays) Object.assign(metrics, {
+      '逾期利息': money(d.interest), '违约金': money(d.penalty), '合计应付款项': money(d.totalDue),
+      '减免金额': money(d.interestDetail.waiver), '减免后应付': money(d.interestDetail.waiverTotal),
+    });
+    const text = Object.entries(metrics).map(([k, v]) => k + '：' + v).join('\n');
+    return { metrics, text, taskId, intent: 'collection', reportOnly: true };
   }
   function context(kind, user, body) {
     const doc = lookup('documents', body.docId, user.id);
@@ -72,20 +77,94 @@ module.exports = function workflow(deps) {
     if (task && data.flow?.stage !== task.status) return { error: '任务阶段不一致，请重新确认事实' };
     if (kind === 'negotiation_call' && body.outlineDocId !== data.outlineDocId) return { error: '请确认当前版本大纲' };
     const strategy = kind === 'negotiation_strategy';
-    const value = kind === 'collection_confirm' ? (cents(body.total) - cents(body.paid)) / 100 :
-      kind === 'filing_create' ? amount(body.amount) : filing?.amount ?? (task ? data.unpaid ?? data.amount : body.amount);
-    return { task, doc, filing, data, amount: value,
+    // 只从本用户当前任务回填。显式清空字段要原样返回供纠正。
+    const input = { ...body };
+    let retryCard;
+    if (strategy || kind === 'collection_confirm' || kind === 'lawyer_letter_create') {
+      const conv = { id: body.convId || task?.conv_id || '' };
+      const defaults = kind === 'collection_confirm' ? collectionForm(conv, task?.id, data)
+        : strategy ? buildNegotiationForm(user, conv, '', { ...data, amount: data.unpaid,
+          counterpartyName: data.contact || data.counterpartyName, taskId: task?.id }).cards[0]
+        : buildLawyerLetterForm(user, conv, '').cards[0];
+      if (!strategy && input.contact == null && input.counterpartyName) input.contact = input.counterpartyName;
+      for (const field of defaults.fields) {
+        if (input[field.name] == null && field.value != null) input[field.name] = field.value;
+      }
+      const issues = intake.errors(input, kind, data);
+      if (Object.keys(issues).length) retryCard = intake.restore(defaults, input, issues);
+    }
+    if (kind === 'negotiation_call' && task?.status === 'negotiation_ready') {
+      const issues = rules.negotiationFieldIssues(data);
+      if (Object.keys(issues).length) {
+        const form = buildNegotiationForm(user, { id: task.conv_id }, '', { ...data, taskId: task.id });
+        retryCard = intake.restore(form.cards[0], data, issues);
+      }
+    }
+    const value = kind === 'collection_confirm' ? (cents(input.total) - cents(input.paid)) / 100 :
+      kind === 'filing_create' ? amount(body.amount) : filing?.amount ?? (task ? data.unpaid ?? data.amount : input.amount);
+    const report = kind === 'collection_remind' && task?.status === 'facts_confirmed' && data.confirmedFacts &&
+      (!data.reviewId || approved(data.reviewId, user.id)) ? collectionReport(data, task.id) : null;
+    return { task, doc, filing, data, amount: value, input, retryCard, report,
       expertApproved: data.reviewAmount === value && approved(data.reviewId, user.id),
-      phone: strategy ? body.phone : data.phone,
-      counterpartyName: strategy ? body.counterpartyName : data.counterpartyName,
+      phone: strategy ? input.phone : data.phone,
+      counterpartyName: strategy ? input.counterpartyName : data.counterpartyName,
       unmaskedDocument: doc && ['collection_send', 'collection_dispatch'].includes(kind) && rules.mask(doc.content) !== doc.content };
+  }
+
+  // 只根据已落库的阶段与当前版本给出下一步。表单未完成时不同时开放操作。
+  function options(task, d) {
+    if (!task) return [];
+    const button = (label, action, extra = {}) => ({ label, action, taskId: task.id, ...extra });
+    const send = (label, docId) => button(label, 'collection_send', { docId, to: d.email });
+    const negotiate = () => button('定制谈判大纲', 'negotiation_from_task');
+    if (d.reviewId && !approved(d.reviewId, task.user_id)) {
+      return [button('查看人工复核结果', 'workflow_review')];
+    }
+    switch (d.flow.stage) {
+      case 'facts_confirmed': return [button('准备首轮友好提醒', 'collection_remind'), negotiate()];
+      case 'reminder_ready': {
+        const { phone, email } = d.channels || {};
+        const docId = d.reminderDocId, callee = d.contact + ' ' + rules.mask(d.phone);
+        const retry = { docId, to: d.email, priorCallId: phone && !phone.connected ? phone.id : undefined,
+          priorEmailId: email && !email.sent ? email.id : undefined };
+        if (phone?.connected) return [button('补发提醒邮件（模拟）', 'collection_dispatch', retry)];
+        if (email?.sent) return [button('仅重拨电话（模拟）', 'collection_dispatch', { ...retry, callee, phoneOnly: true })];
+        if (phone && !email) return [button('补齐邮件并重拨电话（模拟）', 'collection_dispatch', { ...retry, callee })];
+        if (email || phone) return [button('重试未完成的双轨提醒（模拟）', 'collection_dispatch', { ...retry, callee })];
+        return [button('邮件 + 电话双轨发送（模拟）', 'collection_dispatch', { ...retry, callee }),
+          button('仅电话提醒（模拟）', 'collection_call', { docId, callee })];
+      }
+      case 'reminder_sent': return [button('生成正式催款函', 'collection_letter'), negotiate()];
+      case 'letter_ready': return [send('发送正式催款函', d.letterDocId)];
+      case 'letter_sent': return [button('起草律师函并提交审核', 'collection_escalate'), negotiate()];
+      case 'lawyer_letter_ready': return [button('查看律师审核结果', 'workflow_review')];
+      case 'lawyer_letter_reviewed': return [button('确认盖章（模拟）', 'doc_seal', { docId: d.lawyerDocId })];
+      case 'lawyer_letter_sealed': return [send('发送盖章律师函', d.lawyerDocId)];
+      case 'lawyer_letter_sent': return [button('转线上立案', 'filing_from_task')];
+      case 'filing_materials_ready': return [button('确认提交立案申请（模拟）', 'filing_submit', { filingId: d.filingId })];
+      case 'negotiation_ready': return [button('确认大纲 · 发起 AI 外呼（模拟）', 'negotiation_call', { outlineDocId: d.outlineDocId })];
+      case 'negotiation_called': return [button('生成本次通话纪要', 'negotiation_analyze', { callId: d.lastCall.id })];
+      case 'negotiation_done': return d.consensus?.explicit ? [] : [
+        button('确认大纲 · 再次外呼（模拟）', 'negotiation_call', { outlineDocId: d.outlineDocId, priorCallId: d.lastCall.id })];
+      case 'terms_confirmed': return [button('生成还款协议', 'negotiation_agreement')];
+      case 'agreement': return d.agreementSentAt ? [] : [send('发送还款协议', d.agreementDocId)];
+      default: return [];
+    }
+  }
+
+  function present(task, d, cards) {
+    const forms = cards.filter(c => c.type === 'form');
+    const buttons = forms.length ? [] : options(task, d);
+    return [...forms, ...(buttons.length ? [actionsCard('下一步', buttons)] : []),
+      ...cards.filter(c => c.type === 'note' || c.type === 'steps'),
+      ...cards.filter(c => c.type === 'deliverable')];
   }
 
   // 同步事务覆盖额度、文书、证据、历史及首次响应。模型调用不进入事务。
   function execute(kind, user, body, ctx) {
     // R-004 以执行对象和版本标识高风险动作，忽略时间戳等非业务字段。
     const ids = {
-      collection_send: [body.docId, body.to], collection_dispatch: [body.docId, body.to, body.priorCallId],
+      collection_remind: [], collection_send: [body.docId, body.to], collection_dispatch: [body.docId, body.to, body.priorCallId, body.priorEmailId],
       collection_call: [ctx.data.reminderDocId], doc_seal: [body.docId],
       negotiation_call: [body.outlineDocId, body.priorCallId], filing_submit: [body.filingId],
     };
@@ -94,8 +173,22 @@ module.exports = function workflow(deps) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const cached = !readOnly.has(kind) && db.prepare('SELECT result FROM workflow_results WHERE key=?').get(key);
-      if (cached) { db.exec('COMMIT'); return JSON.parse(cached.result); }
-      const out = perform(kind, user, body, ctx);
+      if (cached) {
+        const out = JSON.parse(cached.result);
+        const meta = out.message.meta;
+        const latest = lookup('tasks', meta.taskId, user.id);
+        const allowed = options(latest, JSON.parse(latest.data));
+        // 复用原结果，不再展示已经过期的操作或补正表单。
+        meta.cards = meta.cards.filter(c => {
+          if (c.type === 'actions') return JSON.stringify(c.buttons) === JSON.stringify(allowed);
+          if (c.type === 'form') return (c.action === 'negotiation_terms' && latest.status === 'negotiation_done') ||
+            (c.action === 'filing_create' && latest.status === 'filing_incomplete');
+          return true;
+        });
+        db.exec('COMMIT');
+        return out;
+      }
+      const out = perform(kind, user, ctx.input, ctx);
       if (!readOnly.has(kind) && !out.message.meta.incomplete) {
         db.prepare('INSERT INTO workflow_results VALUES (?,?,?)').run(key, JSON.stringify(out), now());
       }
@@ -103,6 +196,15 @@ module.exports = function workflow(deps) {
       return out;
     } catch (e) {
       db.exec('ROLLBACK');
+      if (e instanceof WorkflowError && kind === 'filing_create' && e.quota) {
+        const form = buildFilingForm(user, { id: body.convId }, '', { taskId: body.taskId });
+        return actionMessage(user, body, e.message, [intake.restore(form.cards[0], body, {})], { draft: true, incomplete: true });
+      }
+      if (e instanceof WorkflowError && e.quota && ctx.task) {
+        const current = lookup('tasks', ctx.task.id, user.id);
+        return actionMessage(user, body, e.message, present(current, JSON.parse(current.data), []),
+          { taskId: current.id, incomplete: true, draft: true });
+      }
       if (e instanceof WorkflowError) return { error: e.message };
       throw e;
     }
@@ -135,7 +237,7 @@ module.exports = function workflow(deps) {
     }
     function consume(item) {
       const result = quota.consume(user, item);
-      requireStep(result.ok, result.error);
+      if (!result.ok) throw Object.assign(new WorkflowError(result.error), { quota: true });
     }
     function ticket(question) {
       const id = uid('exp_');
@@ -151,8 +253,6 @@ module.exports = function workflow(deps) {
       }
     }
     const pending = () => !!d.reviewId && !approved(d.reviewId, user.id);
-    const button = (label, action, extra = {}) => ({ label, action, taskId: task.id, ...extra });
-    const next = (...buttons) => actionsCard('下一步', buttons);
     const deliver = (item, summary) => docCard(item, { summary, actions: [
       { label: '预览', action: 'preview_doc', docId: item.id },
       { label: '下载 Word', action: 'download_doc', docId: item.id },
@@ -161,9 +261,12 @@ module.exports = function workflow(deps) {
       const manualReview = pending();
       if (manualReview) {
         text = rules.MANUAL_DRAFT + ' R-008 工单 ' + d.reviewId + '\n\n' + text;
-        cards.push(next(button('查看人工复核结果', 'workflow_review')));
       }
-      return actionMessage(user, body, text, cards, { taskId: task?.id, manualReview, ...extra });
+      return actionMessage(user, body, text, present(task, d, cards), { taskId: task?.id, manualReview, ...extra });
+    }
+    function retry(card, reason) {
+      const errors = [...new Set(card.fields.map(f => f.error).filter(Boolean))];
+      return result(reason || '请更正标注的字段。' + errors.join('；'), [card], { incomplete: true, draft: true });
     }
     function document(type, title, content) {
       return createDoc(user.id, { taskId: task.id, convId: conv.id, docType: type, title,
@@ -181,9 +284,6 @@ module.exports = function workflow(deps) {
       const errors = rules.negotiationIssues({ counterpartyName: d.contact, phone: d.phone });
       requireStep(!errors.length, errors.join('；'));
     }
-    function sendButton(id, label) {
-      return button(label, 'collection_send', { docId: id, to: d.email });
-    }
     function prior(data) {
       return [data.channels?.email?.sent && '已发送提醒邮件', data.channels?.phone?.connected && '已电话提醒',
         data.letterSentAt && '已发送正式催款函', data.lawyerSentAt && '已发送律师函'].filter(Boolean).join('、');
@@ -198,26 +298,19 @@ module.exports = function workflow(deps) {
     if (kind === 'collection_confirm') {
       at('facts_ready');
       requireStep(body.demo !== true && body.source !== 'demo', '演示数据不能用于执行，请核对真实事实');
+      if (ctx.retryCard) return retry(ctx.retryCard);
       const total = amount(body.total), paid = amount(body.paid);
-      requireStep(total > paid && paid >= 0, 'R-005 请核对合同总额和已付金额');
       const unpaid = (cents(total) - cents(paid)) / 100;
-      if (body.unpaid != null && body.unpaid !== '') requireStep(amount(body.unpaid) === unpaid, 'R-005 尚欠金额必须等于合同总额减已付金额');
       const creditor = trim(body.creditor), debtor = trim(body.debtor), account = trim(body.account);
-      requireStep(real(creditor) && real(debtor) && real(account), '请确认债权人、债务人和真实收款账户');
       const dueDate = trim(body.dueDate);
-      requireStep(!dueDate || legal.validDate(dueDate), '请核对付款日期');
       const phone = trim(body.phone), contact = trim(body.contact || body.counterpartyName), email = trim(body.email);
-      const errors = rules.negotiationIssues({ counterpartyName: contact, phone });
-      requireStep(!errors.length && emailOk(email), [...errors, !emailOk(email) && '请填写有效收件邮箱'].filter(Boolean).join('；'));
       const facts = legal.collectionFacts('', [], { creditor, debtor, account, email, total, paid, dueDate, contractNo: trim(body.contractNo) });
       const bd = playbook.interestBreakdown(facts);
       reviewAmount(unpaid);
-      move('facts_confirmed', { ...facts, contact, phone, confirmedFacts: true, interestDetail: bd,
+      move('facts_confirmed', { ...facts, amount: unpaid, demo: false, counterpartyName: contact, contact, phone, confirmedFacts: true, interestDetail: bd,
         origins: { ...d.origins, parties: 'confirmed', amounts: 'confirmed', dueDate: dueDate ? 'confirmed' : 'pending', contacts: 'confirmed' },
         interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue });
-      return result('已核对本金 ' + money(unpaid) + '。' + (dueDate ? '约定付款日：' + dueDate : '付款日期待确认，暂不核算逾期费用。'),
-        [stepsCard('阶梯式催款进度', collectionSteps(task.status)), next(button('准备首轮友好提醒', 'collection_remind'),
-          button('定制谈判大纲', 'negotiation_from_task'))]);
+      return result('欠款信息已确认，请选择下一步。');
     }
     if (kind === 'collection_remind') {
       at('facts_confirmed');
@@ -226,12 +319,10 @@ module.exports = function workflow(deps) {
       const reminder = document('首轮催款提醒', '首轮友好提醒 · ' + d.debtor,
         playbook.reminderScript({ ...d, schedule }, d.interestDetail));
       move('reminder_ready', { reminderDocId: reminder.id, schedule });
-      const callee = d.contact + ' ' + rules.mask(d.phone);
-      const offer = d.overdueDays ? '减免金额 ' + money(d.interestDetail.waiver) + '，减免后应付 ' + money(d.interestDetail.waiverTotal) : '暂不计算逾期费用及减免金额';
-      return result('首轮提醒已准备。提醒期限 ' + schedule.reminder + '，' + offer + '。', [
-        deliver(reminder, '邮件正文和电话话术'), stepsCard('阶梯式催款进度', collectionSteps(task.status)),
-        next(button('邮件 + 电话双轨发送（模拟）', 'collection_dispatch', { docId: reminder.id, to: d.email, callee }),
-          button('仅电话提醒（模拟）', 'collection_call', { docId: reminder.id, callee }))]);
+      const summary = ['核算摘要', ctx.reportText || collectionReport(d, task.id).text,
+        'D+3 提醒期限 ' + schedule.reminder, 'D+7 跟进日 ' + schedule.escalation];
+      return result('首轮提醒已准备，请核对后选择发送方式。', [
+        noteCard(summary.join(' · ')), stepsCard('阶梯式催款进度', collectionSteps(task.status)), deliver(reminder)]);
     }
     if (kind === 'collection_dispatch' || kind === 'collection_call') {
       at('reminder_ready');
@@ -240,49 +331,67 @@ module.exports = function workflow(deps) {
       const dual = kind === 'collection_dispatch';
       checkDoc(d.reminderDocId, '首轮催款提醒');
       const channels = { ...d.channels };
+      if (dual) requireStep(body.to === d.email, '收件人与确认信息不一致');
       if (channels.phone && !channels.phone.connected) {
         requireStep(dual && body.priorCallId === channels.phone.id, '请根据最近的未接通记录确认重拨');
       }
-      if (!dual && channels.phone?.connected) return result('电话已接通，请补齐邮件。');
+      if (channels.email && !channels.email.sent) {
+        requireStep(dual && body.priorEmailId === channels.email.id, '请根据最近的邮件失败记录确认补发');
+      }
+      // 在外层幂等事务内分别回滚失败通道的额度、文书和证据，成功通道保留。
+      function attempt(run, failed) {
+        db.exec('SAVEPOINT channel');
+        try {
+          const outcome = run();
+          db.exec('RELEASE channel');
+          return outcome;
+        } catch (err) {
+          db.exec('ROLLBACK TO channel; RELEASE channel');
+          return { ...failed, id: uid('attempt_'), at: now(),
+            error: err instanceof WorkflowError ? err.message : '本地模拟执行失败，请重试' };
+        }
+      }
       if (!channels.phone?.connected) {
-        consume('call');
-        const call = playbook.simulateCall({ facts: d, attitude: body.attitude });
-        channels.phone = callRecord(call, d);
+        channels.phone = attempt(() => {
+          consume('call');
+          const call = playbook.simulateCall({ facts: d, attitude: body.attitude, retry: (channels.attempts?.length || 0) + 1 });
+          return callRecord(call, d);
+        }, { connected: false });
         channels.attempts = [...(channels.attempts || []), channels.phone];
       }
       if (dual && !channels.email?.sent) {
-        requireStep(body.to === d.email, '收件人与确认信息不一致');
-        channels.email = { sent: true, at: now(), to: d.email, docId: doc.id };
-        db.prepare('UPDATE documents SET sent_to=?,sent_at=? WHERE id=?').run(d.email, channels.email.at, doc.id);
-        evidence('首轮提醒邮件', d.email + '\n' + doc.content);
+        channels.email = attempt(() => {
+          const at = now();
+          db.prepare('UPDATE documents SET sent_to=?,sent_at=? WHERE id=?').run(d.email, at, doc.id);
+          evidence('首轮提醒邮件', d.email + '\n' + doc.content);
+          return { sent: true, at, to: d.email, docId: doc.id };
+        }, { sent: false, to: d.email, docId: doc.id });
+        channels.emailAttempts = [...(channels.emailAttempts || []), channels.email];
       }
-      const done = channels.email?.sent && channels.phone?.connected;
+      const { email, phone } = channels;
+      const done = email?.sent && phone.connected;
       move(done ? 'reminder_sent' : 'reminder_ready', { channels, nextFollowUpAt: done ? d.schedule.reminder : null });
-      return result(done ? '已模拟完成双轨跟进。D+3 跟进日 ' + d.schedule.reminder + '，D+7 跟进日 ' + d.schedule.escalation + '。'
-        : channels.email?.sent ? '邮件已发送，电话尚未接通。' : '邮件尚未发送，请补齐双轨。', [
-        stepsCard('双轨跟进', [{ label: '提醒邮件', status: channels.email?.sent ? 'done' : 'pending' },
-          { label: '电话提醒', status: channels.phone.connected ? 'done' : 'pending' }]),
-        deliver(lookup('documents', channels.phone.docId, user.id), '模拟外呼记录'),
-        next(done ? button('生成正式催款函', 'collection_letter') :
-          button(channels.email?.sent ? '确认仅重拨电话（模拟）' : '补齐双轨发送（模拟）', 'collection_dispatch', {
-            docId: d.reminderDocId, to: d.email, callee: d.contact + ' ' + rules.mask(d.phone),
-            priorCallId: channels.phone.connected ? undefined : channels.phone.id, phoneOnly: !!channels.email?.sent,
-          }),
-        button('定制谈判大纲', 'negotiation_from_task'))]);
+      const cards = [stepsCard('双轨跟进', [
+        { label: email?.sent ? '邮件已发送' : '邮件未发送' + (email?.error ? '，' + email.error : ''), status: email?.sent ? 'done' : 'pending' },
+        { label: phone.connected ? '电话已接通' : '电话未完成，' + (phone.error || phone.result), status: phone.connected ? 'done' : 'pending' },
+      ])];
+      if (phone.docId && !ctx.data.channels?.phone?.connected) {
+        cards.push(deliver(lookup('documents', phone.docId, user.id), '模拟外呼记录'));
+      }
+      return result(done ? '双轨提醒已完成。' : '双轨提醒尚未完成，请继续未完成的操作。', cards);
     }
     if (kind === 'collection_letter') {
       at('reminder_sent');
       requireStep(d.channels?.phone?.connected && d.channels?.email?.sent, '请先完成双轨提醒');
       const letter = document('催款函', '正式催款函 · ' + d.debtor, legal.genCollectionLetter(d));
       move('letter_ready', { letterDocId: letter.id });
-      return result('正式催款函已生成，请核对文书与收件人。', [deliver(letter, '正式催款函'),
-        next(sendButton(letter.id, '发送正式催款函'))]);
+      return result('请核对文书与收件人。', [deliver(letter)]);
     }
 
     if (['collection_escalate', 'lawyer_letter', 'lawyer_letter_create'].includes(kind)) {
       if (kind === 'lawyer_letter_create') {
-        requireStep(!task && real(body.creditor) && real(body.debtor) && amount(body.amount) > 0 &&
-          emailOk(body.email) && real(body.account) && (!body.dueDate || legal.validDate(body.dueDate)), '请核对主体、账户、日期、金额与收件人');
+        requireStep(!task, '独立律师函请从起草表单进入');
+        if (ctx.retryCard) return retry(ctx.retryCard);
         start('lawyer_letter', '律师函 · ' + body.debtor);
         d = { ...d, ...legal.collectionFacts('', [], { total: amount(body.amount), paid: 0, creditor: body.creditor,
           debtor: body.debtor, dueDate: body.dueDate, account: body.account, email: body.email }), confirmedFacts: true };
@@ -295,7 +404,7 @@ module.exports = function workflow(deps) {
       const reviewId = ticket('R-011 律师函审核 · ' + draft.id + ' · ' + sha256(draft.content));
       move('lawyer_letter_ready', { lawyerDocId: draft.id, lawyerReviewId: reviewId, lawyerHash: sha256(draft.content) });
       return result('律师函草稿已提交审核。R-011 工单 ' + reviewId + '，审核通过后方可盖章。', [
-        deliver(draft, '待审核草稿'), next(button('查看律师审核结果', 'workflow_review'))], { reviewId });
+        deliver(draft, '待审核草稿')], { reviewId });
     }
     if (kind === 'workflow_review') {
       requireStep(task && (d.reviewId || d.lawyerReviewId), '无关联审核');
@@ -306,11 +415,11 @@ module.exports = function workflow(deps) {
       }
       if (pending()) return result('R-008 尚未通过，请等待专家复核。');
       if (task.status === 'lawyer_letter_ready') {
-        if (!approved(d.lawyerReviewId, user.id)) return result('R-011 尚未通过律师审核。', [next(button('查看律师审核结果', 'workflow_review'))]);
+        if (!approved(d.lawyerReviewId, user.id)) return result('R-011 尚未通过律师审核。');
         move('lawyer_letter_reviewed');
       }
       if (task.status === 'lawyer_letter_reviewed') {
-        return result('律师函审核已通过，等待人工确认盖章。', [next(button('确认盖章（模拟）', 'doc_seal', { docId: d.lawyerDocId }))]);
+        return result('律师函审核已通过，等待人工确认盖章。');
       }
       return result('人工复核已通过，可继续原任务。');
     }
@@ -327,19 +436,16 @@ module.exports = function workflow(deps) {
       db.prepare('UPDATE documents SET sealed=1,content=? WHERE id=?').run(content, doc.id);
       evidence('模拟签章 · ' + doc.id, content, '盖章文书');
       move('lawyer_letter_sealed', { sealedDocId: doc.id, sealedAt: now() });
-      return result('已模拟盖章，尚未发送。', [deliver({ ...doc, sealed: 1 }, '已盖章律师函'),
-        next(sendButton(doc.id, '发送盖章律师函'))]);
+      return result('已模拟盖章，尚未发送。', [deliver({ ...doc, sealed: 1 })]);
     }
     if (kind === 'collection_send') {
       requireStep(d.confirmedFacts && task && doc && !doc.sent_at && emailOk(body.to) && body.to === d.email, '请检查文书、发送记录和已确认收件人');
       if (task.type === 'collection') contacts();
-      const buttons = [];
       if (doc.doc_type === '律师函') {
         checkDoc(d.lawyerDocId, '律师函');
         requireStep(doc.sealed && d.sealedDocId === doc.id && approved(d.lawyerReviewId, user.id), 'R-011 请先审核并盖章');
         at('lawyer_letter_sealed');
         move('lawyer_letter_sent', { lawyerSentAt: now() });
-        buttons.push(button('转线上立案', 'filing_from_task'));
       } else if (doc.doc_type === '还款协议') {
         checkDoc(d.agreementDocId, '还款协议');
         at('agreement');
@@ -349,11 +455,10 @@ module.exports = function workflow(deps) {
         at('letter_ready');
         requireStep(d.channels?.email?.sent && d.channels?.phone?.connected, '未完成双轨提醒');
         move('letter_sent', { letterSentAt: now(), nextFollowUpAt: d.schedule.escalation });
-        buttons.push(button('起草律师函并提交审核', 'collection_escalate'), button('定制谈判大纲', 'negotiation_from_task'));
       }
       db.prepare('UPDATE documents SET sent_to=?,sent_at=? WHERE id=?').run(d.email, now(), doc.id);
       evidence(doc.title + ' · 发送记录', [d.email, now(), sha256(doc.content)].join('\n'));
-      return result(doc.doc_type + '已模拟发送至 ' + d.email, buttons.length ? [next(...buttons)] : []);
+      return result(doc.doc_type + '已模拟发送至 ' + d.email);
     }
 
     if (kind === 'negotiation_from_task') {
@@ -365,28 +470,25 @@ module.exports = function workflow(deps) {
       const source = task?.type === 'collection' ? task : null;
       if (source) requireStep(d.confirmedFacts, '请先确认催款事实');
       else if (task) at('negotiation_ready');
+      if (ctx.retryCard) return retry(ctx.retryCard);
       const value = amount(body.amount ?? d.unpaid);
       const paid = amount(body.paid ?? d.paid);
       const total = amount(body.total ?? d.total);
-      requireStep(value > 0 && paid >= 0 && cents(total) === cents(value) + cents(paid), 'R-005 请核对总额、已付和未付');
-      if (body.unpaid != null) requireStep(amount(body.unpaid) === value, 'R-005 尚欠金额不一致');
-      if (task) requireStep(value === d.unpaid && total === d.total && paid === d.paid, 'R-005 与任务已确认金额不符');
       const info = {};
       for (const k of ['creditor','debtor','account','email','counterpartyName','phone','counterpartyTitle',
         'scenario','attitude','goal','bottomLine','concession']) info[k] = trim(body[k] ?? d[k]);
-      requireStep(real(info.creditor) && real(info.debtor) && real(info.account) && emailOk(info.email), '请核对双方主体、收款账户及邮箱');
-      if (source) requireStep(['creditor', 'debtor', 'account'].every(k => info[k] === d[k]), '主体或账户与催款任务不一致');
-      requireStep(real(info.goal) && real(info.bottomLine) && real(info.concession), '请确认谈判目标、底线与可让步空间');
-      requireStep(Object.values(info).every(v => !/[\r\n]/.test(v)), '大纲字段不得夹带其他发言');
+      const dueDate = trim(body.dueDate);
+      const { overdueDays } = legal.collectionFacts('', [], { total, paid, dueDate });
       const data = { ...info, confirmedFacts: true, total, paid, unpaid: value, amount: value,
-        contractNo: d.contractNo, dueDate: d.dueDate, overdueDays: d.overdueDays, schedule: d.schedule,
+        contractNo: d.contractNo, dueDate, overdueDays, schedule: d.schedule,
         parentTaskId: source?.id || d.parentTaskId, priorAction: source ? prior(d) : d.priorAction };
       if (!task || source) start('negotiation', '谈判 · ' + info.debtor);
       reviewAmount(value);
       const outline = document('谈判大纲', '谈判大纲 · ' + info.debtor, playbook.negotiationOutline(data));
       move('negotiation_ready', { ...data, outlineDocId: outline.id });
-      return result('请核对谈判大纲和被叫信息。', [deliver(outline, '待确认大纲'),
-        next(button('确认大纲 · 发起 AI 外呼（模拟）', 'negotiation_call', { outlineDocId: outline.id }))]);
+      const report = ['谈判大纲', '尚欠本金 ' + money(d.unpaid), '目标 ' + d.goal, '底线 ' + d.bottomLine,
+        '可让步范围 ' + d.concession, '已采取措施 ' + (d.priorAction || '暂无执行记录')];
+      return result('请核对大纲和被叫信息。', [noteCard(rules.mask(report.join(' · '))), deliver(outline)]);
     }
     if (kind === 'negotiation_call') {
       at('negotiation_ready', 'negotiation_done');
@@ -398,8 +500,7 @@ module.exports = function workflow(deps) {
       const current = { ...callRecord(call, d), outlineDocId: d.outlineDocId };
       move('negotiation_called', { confirmedOutlineId: d.outlineDocId, calls: [...calls, current],
         lastCall: current, transcript: call.transcript, minutes: null, minutesCallId: null, consensus: null });
-      return result('已模拟外呼，编号 ' + current.id, [deliver(lookup('documents', current.docId, user.id), '本次外呼'),
-        next(button('生成本次通话纪要', 'negotiation_analyze', { callId: current.id }))], { callId: current.id });
+      return result('已模拟外呼，请核对通话记录。', [deliver(lookup('documents', current.docId, user.id))], { callId: current.id });
     }
     function termsForm() {
       return formCard('', '补充并确认双方还款条件', '请根据双方已确认的条件填写。尚欠本金 ' + money(d.unpaid) + '，余款按本金减首期计算。', [
@@ -423,9 +524,9 @@ module.exports = function workflow(deps) {
       const item = document('沟通纪要', '沟通纪要 · ' + callId, '外呼编号：' + callId + '\n' + minutes);
       if (!d.transcript) evidence('补录转写 · ' + callId, transcript, '通话记录');
       move('negotiation_done', { transcript, minutes, minutesCallId: callId, minutesDocId: item.id, consensus: { ...consensus, callId } });
-      return result(consensus.explicit ? '对方已明确承诺还款，请核对具体条件。' : '本次未达成明确共识，暂不生成协议。',
-        [deliver(item, '本次外呼纪要'), consensus.explicit ? termsForm() :
-          next(button('确认大纲 · 再次外呼（模拟）', 'negotiation_call', { outlineDocId: d.outlineDocId, priorCallId: callId }))]);
+      const summary = consensus.explicit ? '对方明确承诺还款，' + consensus.commitments.join('；') : '未取得明确还款承诺，暂不生成协议。';
+      return result(consensus.explicit ? '请核对双方还款条件。' : '请核对沟通结果。',
+        [...(consensus.explicit ? [termsForm()] : []), noteCard(rules.mask('通话纪要 · ' + summary)), deliver(item)]);
     }
     if (kind === 'negotiation_terms' || kind === 'negotiation_agreement') {
       at('negotiation_done', 'terms_confirmed');
@@ -435,23 +536,30 @@ module.exports = function workflow(deps) {
         at('negotiation_done');
         requireStep(body.callId === callId, '确认条件与本次纪要不一致');
         const firstPay = amount(body.firstPay), firstDate = trim(body.firstDate), restDate = trim(body.restDate);
-        if (body.confirmed !== true || !(firstPay > 0 && firstPay < d.unpaid) || !legal.validDate(firstDate) ||
-            !legal.validDate(restDate) || firstDate >= restDate) {
-          return result('请补齐并明确确认首期金额和两期日期。', [termsForm()], { incomplete: true });
-        }
+        const issues = {};
         const rest = (cents(d.unpaid) - cents(firstPay)) / 100;
         const percent = d.consensus.firstPercent;
-        requireStep((d.consensus.firstPay == null || d.consensus.firstPay === firstPay) &&
-          (!percent || Math.round(cents(d.unpaid) * Number(percent) / 100) === cents(firstPay)) &&
-          d.consensus.amounts.every(n => [d.unpaid, firstPay, rest].includes(n)) &&
-          d.consensus.dates.every(date => [firstDate, restDate].includes(date)), '还款条件与对方承诺不一致');
+        if (!(firstPay > 0 && firstPay < d.unpaid)) issues.firstPay = '应大于零并小于尚欠本金';
+        else if ((d.consensus.firstPay != null && d.consensus.firstPay !== firstPay) ||
+          (percent && Math.round(cents(d.unpaid) * Number(percent) / 100) !== cents(firstPay)) ||
+          d.consensus.amounts.some(n => ![d.unpaid, firstPay, rest].includes(n))) issues.firstPay = '与对方承诺不一致';
+        if (!legal.validDate(firstDate)) issues.firstDate = '请填写有效日期';
+        if (!legal.validDate(restDate) || (!issues.firstDate && firstDate >= restDate)) issues.restDate = '请输入首期之后的有效日期';
+        if (d.consensus.dates.some(date => ![firstDate, restDate].includes(date))) {
+          for (const key of ['firstDate', 'restDate']) {
+            if (!d.consensus.dates.includes(body[key])) issues[key] = '与通话日期约定不一致';
+          }
+        }
+        if (body.confirmed !== true || Object.keys(issues).length) {
+          return retry(intake.restore(termsForm(), body, issues), '请核对并确认双方还款条件。');
+        }
         move('terms_confirmed', { termsConfirmed: true, termsCallId: callId, firstPay, firstDate, restDate });
-        return result('已确认首期 ' + money(firstPay) + '，余款 ' + money(rest) + '。', [next(button('生成还款协议', 'negotiation_agreement'))]);
+        return result('还款条件已确认。', [noteCard('首期 ' + money(firstPay) + '（' + firstDate + '），余款 ' + money(rest) + '（' + restDate + '）')]);
       }
       if (!d.termsConfirmed || d.termsCallId !== callId) return result('请先确认还款条件。', [termsForm()], { incomplete: true });
       const agreement = document('还款协议', '还款协议 · ' + d.debtor, playbook.genAgreement(d));
       move('agreement', { agreementDocId: agreement.id });
-      return result('已根据本次纪要和确认条件生成还款协议。', [deliver(agreement, '待双方签署'), next(sendButton(agreement.id, '发送还款协议'))]);
+      return result('已根据本次纪要和确认条件生成还款协议。', [deliver(agreement, '待双方签署')]);
     }
 
     if (kind === 'filing_from_task') {
@@ -465,11 +573,14 @@ module.exports = function workflow(deps) {
       else start('filing', '线上立案');
       const f = { amount: amount(body.amount) || 0 };
       for (const k of ['plaintiff', 'defendant', 'cause', 'court', 'facts', 'dueDate', 'materials', 'authority']) f[k] = trim(body[k]);
+      const issues = filingIssues(f);
       if (task.type !== 'filing') {
-        requireStep(d.lawyerSentAt && d.unpaid === f.amount && d.creditor === f.plaintiff && d.debtor === f.defendant &&
-          (!d.dueDate || d.dueDate === f.dueDate), 'R-005 立案主体、日期或标的与确认信息不符');
+        requireStep(d.lawyerSentAt, '请先完成律师函送达');
+        for (const [k, v] of Object.entries({ plaintiff: d.creditor, defendant: d.debtor, amount: d.unpaid, dueDate: d.dueDate })) {
+          if (v && f[k] !== v) issues[k] = 'R-005 与原任务不符，请核对' + ({ plaintiff: '原告', defendant: '被告', amount: '标的额', dueDate: '日期' })[k];
+        }
       }
-      const missing = missingFiling(f);
+      const missing = Object.values(issues);
       const filingId = d.filingId || uid('fil_');
       if (!missing.length) {
         f.interest = legal.collectionFacts('', [], { total: f.amount, paid: 0, dueDate: f.dueDate }).interest;
@@ -482,6 +593,7 @@ module.exports = function workflow(deps) {
       if (missing.length) {
         move('filing_incomplete', { filingId, amount: f.amount, missing });
         const form = buildFilingForm(user, conv, '', { ...f, taskId: task.id });
+        intake.restore(form.cards[0], body, issues);
         return result('预审未通过，请补充：' + missing.join('、'), form.cards, { filingId, missing });
       }
       reviewAmount(f.amount);
@@ -489,12 +601,11 @@ module.exports = function workflow(deps) {
       const claim = document('起诉状', '民事起诉状 · ' + f.defendant, legal.genComplaint(f));
       const list = document('证据目录', '证据目录 · ' + f.defendant, legal.genEvidenceList(f));
       move('filing_materials_ready', { filingId, amount: f.amount, claimId: claim.id, listId: list.id, missing: [] });
-      return result('材料预审通过。请核对文书、管辖与授权。', [deliver(claim, '起诉状'), deliver(list, '证据目录'),
-        next(button('确认提交立案申请（模拟）', 'filing_submit', { filingId }))], { filingId });
+      return result('请核对文书、管辖与授权。', [noteCard('材料预审通过'), deliver(claim), deliver(list)], { filingId });
     }
     if (kind === 'filing_submit') {
       requireStep(filing && filing.id === d.filingId, '请指定本任务的立案申请');
-      const missing = missingFiling(JSON.parse(filing.data));
+      const missing = Object.values(filingIssues(JSON.parse(filing.data)));
       requireStep(!missing.length && filing.status === '预审通过', '预审未通过或已提交，缺项：' + missing.join('、'));
       at('filing_materials_ready');
       for (const [id, type] of [[d.claimId, '起诉状'], [d.listId, '证据目录']]) {

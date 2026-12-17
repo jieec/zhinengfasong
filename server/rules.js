@@ -175,14 +175,17 @@ function checkAction(kind, confirmed, context) {
 
 const PLACEHOLDERS = /^(?:对方(?:负责人|联系人|当事人|代表|公司|经理|老板)?|相关负责人|负责人|联系人|债务人|当事人|客户|未知|不详|待定|待确认|待补充|未填写|待填写|未提供|暂无|无|测试|先生|女士|[x某*]+|匿名|null|undefined)$/i;
 function negotiationIssues(data = {}) {
+  return Object.values(negotiationFieldIssues(data));
+}
+function negotiationFieldIssues(data = {}, contact = 'counterpartyName') {
   const name = String(data.counterpartyName ?? data.counterparty ?? '').normalize('NFKC').replace(/\s/g, '');
   const phone = String(data.phone ?? '').trim();
-  const issues = [];
+  const issues = {};
   if (/经办人|待填写|待核实/.test(name) || !/\p{L}/u.test(name) || PLACEHOLDERS.test(name) || /^(对方负责人|对方联系人)|某某|某$|^某(?:先生|女士)|[xX*]{2,}/.test(name)) {
-    issues.push('R-010 请补充联系人真实姓名，不能使用占位称呼');
+    issues[contact] = 'R-010 请补充联系人真实姓名，不能使用占位称呼';
   }
   if (!/^(?:1[3-9]\d{9}|0[1-9]\d{1,2}-?\d{7,8})$/.test(phone) || /^(\d)\1+$/.test(phone)) {
-    issues.push('R-010 请填写有效的 11 位手机号或带区号座机号');
+    issues.phone = 'R-010 请填写有效的 11 位手机号或带区号座机号';
   }
   return issues;
 }
@@ -329,6 +332,6 @@ function reviewText(draft, baseText, source) {
 }
 
 module.exports = {
-  yuan, RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues,
+  yuan, RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues, negotiationFieldIssues,
   mask, maskPayload, disclosureIssues, safeText, reviewFacts, factDiff, factsMatch, reviewText,
 };

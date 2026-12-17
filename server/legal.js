@@ -49,7 +49,7 @@ function parseAmountToken(num, unit) {
   if (!isFinite(v)) return null;
   return unit === '万' ? Math.round(v * 10000 * 100) / 100 : v;
 }
-function parseAmounts(text) {
+function parseAmounts(text, { labelled = false } = {}) {
   const t = String(text || '').normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?!\d))/g, '').replace(/\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?/g, '');
   const UNIT = '(\\d+(?:\\.\\d+)?)\\s*(万|元|块)?';
   const find = (re) => {
@@ -59,6 +59,17 @@ function parseAmounts(text) {
   let total = find(new RegExp('(?:发票|合同|总金额|总额|标的额|货款总额|欠款总额|总价|价款)[^\\d]{0,8}' + UNIT));
   let paid = find(new RegExp('(?:已付|已支付|已还|已结|已付款|已偿还|付了|支付了)[^\\d]{0,6}' + UNIT));
   let unpaid = find(new RegExp('(?:尚欠|还欠|拖欠|欠款|未付|未还|剩余|尾款)[^\\d]{0,8}' + UNIT));
+  if (labelled) {
+    // 多个字段相邻时不跨过其他标签取值，也不把日期、合同编号或电话号码当作金额。
+    const read = label => find(new RegExp('(?:' + label + ')(?:金额|款项|本金|货款|款)?\\s*[:为是共计约]*\\s*(?:人民币|¥)?\\s*' + UNIT));
+    total = read('发票总额|合同总额|合同金额|总金额|总额|标的额|货款总额|总价|价款|应付总额|合同|发票');
+    paid = read('已付|已支付|已还|已结|已付款|已偿还|付了|支付了');
+    unpaid = read('尚欠|还欠|拖欠|欠款|未付|未还|剩余|尾款');
+    if (paid == null && total != null && unpaid != null && total >= unpaid) paid = Math.round((total - unpaid) * 100) / 100;
+    if (total == null && paid != null && unpaid != null) total = Math.round((paid + unpaid) * 100) / 100;
+    if (unpaid == null && total != null && paid != null && total >= paid) unpaid = Math.round((total - paid) * 100) / 100;
+    return { total: total ?? '', paid: paid ?? '', unpaid: unpaid ?? '' };
+  }
   if (total == null && paid == null && unpaid == null) {
     // fallback: first two amounts
     const all = [...t.matchAll(/(\d+(?:\.\d+)?)\s*(万|元)/g)].map((m) => parseAmountToken(m[1], m[2]));

@@ -147,54 +147,37 @@ function callTranscriptDoc(call, facts = {}) {
 }
 
 /* ---------------- intent responders ---------------- */
-function buildCollectionResponse(user, conv, content, files, options) {
-  const fileText = files.map((f) => f.text || '').join('\n');
-  const facts = legal.collectionFacts(content + '\n' + fileText, files);
-  const demo = /演示数据|示例数据|模拟数据|示例金额/.test(content + fileText);
-  const bd = playbook.interestBreakdown(facts);
-  Object.assign(facts, { interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue, interestDetail: bd });
-  const taskId = createTask(user.id, conv.id, 'collection', `智能催款 · ${facts.debtor}`, Object.assign({}, facts, {
-    confirmedFacts: false,
-    origins: { amounts: demo ? 'demo' : facts.total ? 'extracted' : 'pending', dueDate: demo ? 'demo' : facts.dueDate ? 'extracted' : 'pending',
-      parties: /待确认/.test(facts.debtor) ? 'pending' : 'extracted', contacts: 'pending' },
+const intake = require('./intake');
+function buildCollectionResponse(user, conv, content, files, options = {}) {
+  const facts = intake.extract([content, ...files.map(f => f.text || '')].join('\n'));
+  const origin = value => facts.demo ? 'demo' : value ? 'extracted' : 'pending';
+  const taskId = createTask(user.id, conv.id, 'collection', '智能催款 · ' + (facts.debtor || '待确认'), {
+    ...facts, deepThink: options.deepThink, confirmedFacts: false, files: files.map(f => f.name),
+    origins: { amounts: origin(facts.total && facts.paid !== ''), dueDate: origin(facts.dueDate),
+      parties: origin(facts.creditor && facts.debtor), contacts: origin(facts.contact && facts.phone && facts.email) },
     flow: { stage: 'facts_ready', stageAt: now(), history: [{ stage: 'facts_ready', at: now() }] },
-  }));
+  });
+  const card = collectionForm(conv, taskId, facts);
+  return { intent: 'collection', intakeOnly: true, text: intake.questions(card, facts.demo),
+    cards: [card], taskId, manualReview: rules.needsReview(facts.unpaid) };
+}
+function collectionForm(conv, taskId, facts) {
   const fields = [
-    { name: 'creditor', label: '债权人（我方）', type: 'text', value: facts.creditor, required: true },
-    { name: 'debtor', label: '债务人全称', type: 'text', value: demo || /待确认/.test(facts.debtor) ? '' : facts.debtor, required: true },
-    { name: 'total', label: '合同/发票总额（元）', type: 'number', value: demo ? '' : (facts.total || ''), required: true },
-    { name: 'paid', label: '已付金额（元）', type: 'number', value: demo ? '' : facts.paid, required: true },
-    { name: 'dueDate', label: '约定付款日期', type: 'date', value: demo ? '' : facts.dueDate, required: false },
-    { name: 'account', label: '收款账户', type: 'text', value: facts.account, required: true },
-    { name: 'email', label: '对方接收邮箱', type: 'text', value: facts.email, required: true },
+    { name: 'creditor', label: '债权人（我方）', type: 'text', required: true },
+    { name: 'debtor', label: '债务人全称', type: 'text', required: true },
+    { name: 'total', label: '合同/发票总额（元）', type: 'number', required: true },
+    { name: 'paid', label: '已付金额（元）', type: 'number', required: true },
+    { name: 'unpaid', label: '尚欠本金（元，留空自动核算）', type: 'number' },
+    { name: 'dueDate', label: '约定付款日期', type: 'date' },
+    { name: 'account', label: '收款账户', type: 'text', required: true },
+    { name: 'email', label: '对方接收邮箱', type: 'text', required: true },
     { name: 'contact', label: '对方联系人姓名', type: 'text', required: true },
     { name: 'phone', label: '对方联系电话', type: 'text', required: true },
     { name: 'contractNo', label: '合同编号（如有）', type: 'text' },
   ];
-  const text = [
-    demo ? '演示数据仅供预览，请重新填写真实事实。' : legal.collectionSummary(facts),
-    '',
-    '### 逾期利息 / 违约金计算明细',
-    ...(bd.days && !demo ? playbook.breakdownLines(bd) : ['- 尚未逾期或未填写约定付款日期，暂未计算利息与违约金（填写日期后自动核算）。']),
-    '',
-    '确认后准备首轮提醒，经人工确认后邮件与电话双轨跟进，再按正式催款函、律师函、立案顺序处理。',
-  ].join('\n');
-  const cards = [
-    formCard('form_collection', '确认欠款信息', '请逐项核对欠款方全称、金额、约定付款日期与收款账户，确认后进入首轮提醒准备阶段。', fields, '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id }),
-    stepsCard('阶梯式催款路径', collectionSteps('facts_ready')),
-  ];
-  const manualReview = !demo && rules.needsReview(facts.unpaid);
-  if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
-  const amount = n => legal.fmtMoney(n) + ' 元';
-  const metrics = {
-    '合同总额': amount(facts.total), '已付金额': amount(facts.paid), '尚欠本金': amount(facts.unpaid),
-    '约定付款日期': facts.dueDate || '待确认',
-  };
-  if (bd.days) Object.assign(metrics, {
-    '逾期利息': amount(bd.interest), '违约金': amount(bd.penalty),
-    '合计应付款项': amount(bd.totalDue), '减免金额': amount(bd.waiver),
-  });
-  return { intent: 'collection', text, cards, taskId, manualReview, metrics: demo ? {} : metrics };
+  for (const field of fields) field.value = facts[field.name] ?? '';
+  return formCard('', '确认欠款信息', '已填信息可直接核对，付款日期不明可留空。', fields,
+    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id });
 }
 
 function buildContractResponse(user, conv, content, files, options) {
@@ -281,26 +264,21 @@ function buildFilingForm(user, conv, content, preset = {}) {
 }
 
 function buildNegotiationForm(user, conv, content, preset = {}) {
-  const a = legal.parseAmounts(content);
-  const amount = preset.amount != null ? Number(preset.amount) : (a.unpaid || a.total || 0);
-  const known = [];
-  if (preset.debtor) known.push(`债务人：${preset.debtor}`);
-  if (amount) known.push(`尚欠金额：${legal.fmtMoney(amount)} 元`);
-  if (preset.dueDate) known.push(`约定付款日：${preset.dueDate}`);
-  if (preset.email) known.push(`对方邮箱：${preset.email}`);
-  const desc = (known.length ? `已从材料中自动识别以下信息，无需重复填写：${known.join('；')}。` : '')
-    + '沟通前请补充对方联系人姓名、联系电话与协商底线（系统将做“内容 + 联系方式”双重校验）；提交后 NegotiationAgent 将生成《谈判大纲》，确认后即可发起 AI 外呼（全程录音存档）。';
+  preset = { ...intake.extract(content), ...preset };
+  const amount = preset.amount;
+  const desc = '请核对预填内容及协商条件。付款日期不明可留空。';
   const cards = [
     formCard('form_negotiation', '电话谈判 · 沟通前信息收集', desc,
       [
         { name: 'creditor', label: '债权人', type: 'text', value: preset.creditor || '', required: true },
-        { name: 'debtor', label: '债务人', type: 'text', value: preset.debtor || legal.extractDebtor(content), required: true },
+        { name: 'debtor', label: '债务人', type: 'text', value: preset.debtor || '', required: true },
         { name: 'account', label: '收款账户', type: 'text', value: preset.account || '', required: true },
         { name: 'email', label: '收件邮箱', type: 'text', value: preset.email || '', required: true },
-        { name: 'total', label: '总额（元）', type: 'number', value: preset.total ?? (a.total || ''), required: true },
-        { name: 'paid', label: '已付（元）', type: 'number', value: preset.paid ?? a.paid, required: true },
+        { name: 'total', label: '总额（元）', type: 'number', value: preset.total ?? '', required: true },
+        { name: 'paid', label: '已付（元）', type: 'number', value: preset.paid ?? '', required: true },
+        { name: 'dueDate', label: '约定付款日期', type: 'date', value: preset.dueDate || '' },
         { name: 'counterpartyName', label: '对方联系人姓名', type: 'text', value: preset.counterpartyName || '', placeholder: '如：李强（不能填写“对方负责人”）', required: true },
-        { name: 'counterpartyTitle', label: '对方职务', type: 'text', value: preset.counterpartyTitle || '财务负责人', required: false },
+        { name: 'counterpartyTitle', label: '对方职务', type: 'text', value: preset.counterpartyTitle || '', required: false },
         { name: 'phone', label: '对方联系电话', type: 'text', value: preset.phone || '', placeholder: '11 位手机号或带区号座机', required: true },
         { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '货款催收', options: ['货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
         { name: 'amount', label: '尚欠本金（元）', type: 'number', value: amount, required: true },
@@ -312,7 +290,7 @@ function buildNegotiationForm(user, conv, content, preset = {}) {
   ];
   return {
     intent: 'negotiation', manualReview: rules.needsReview(amount),
-    text: '已进入电话谈判流程（NegotiationInfoCollectAgent）。请核对并补充下方信息，提交后我将生成包含「身份信息 / 事实陈述 / 法律依据 / 沟通诉求 / 协商底线」的《谈判大纲》；确认大纲并完成“内容 + 联系方式”双重校验后，可发起 AI 外呼并全程录音存档。',
+    text: intake.questions(cards[0], preset.demo),
     cards,
   };
 }
@@ -447,7 +425,7 @@ async function handleAction(kind, user, body, { review, manualReview, context })
 /* ---------------- 多 Agent 协作运行时 ---------------- */
 const workflow = require('./workflow')({
   db, now, uid, sha256, quota, createTask, createDoc, addEvidence, actionMessage,
-  docCard, actionsCard, stepsCard, formCard, collectionSteps, buildFilingForm, buildNegotiationForm, callTranscriptDoc,
+  docCard, actionsCard, stepsCard, noteCard, formCard, collectionForm, collectionSteps, buildLawyerLetterForm, buildFilingForm, buildNegotiationForm, callTranscriptDoc,
 });
 const agents = require('./agents')({
   db, legal, now, uid, parseJson, LLM,
