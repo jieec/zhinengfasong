@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { db, UPLOAD_DIR, now, uid } = require('./db');
 const { buildDocx, extractDocxText } = require('./docgen');
 const legal = require('./legal');
+const rules = require('./rules');
 const playbook = require('./playbook');
 const quota = require('./quota')({ db, now, uid });
 function logLlmCall(userId, scene, tier, ms, ok, fallback) {
@@ -81,7 +82,7 @@ const LLM = {
     try {
       const body = {
         model: opts.model || this.model,
-        messages,
+        messages: rules.maskPayload(messages),
         temperature: opts.temperature == null ? 0.3 : opts.temperature,
         max_tokens: opts.maxTokens || 1800,
         stream: false,
@@ -118,8 +119,8 @@ async function llmConsult(question, contextText, opts = {}) {
   const fallback = legal.consultAnswer(question);
   const deep = !!opts.deepThink;
   const out = await LLM.completeFull([
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: `用户问题：${question}\n${contextText ? '参考材料：' + contextText.slice(0, 6000) : ''}\n\n以下是系统检索到的法律要点，请在此基础上生成更完整、准确的回答（保留结论、法律依据、操作步骤、风险提示结构，并给出免责声明）：\n${fallback}` },
+    { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('consult') },
+    { role: 'user', content: `用户问题：${question}\n${contextText ? '参考材料：' + rules.mask(contextText).slice(0, 6000) : ''}\n\n以下是系统检索到的法律要点，请在此基础上生成更完整、准确的回答（保留结论、法律依据、操作步骤、风险提示结构，并给出免责声明）：\n${fallback}` },
   ], deep
     ? { model: LLM.reasoningModel, temperature: 0.2, maxTokens: 2400, timeout: 90000, thinking: true }
     : { model: LLM.mainModel, temperature: 0.3, maxTokens: 1800 });
@@ -129,6 +130,10 @@ async function llmConsult(question, contextText, opts = {}) {
 
 /* ---------------- conversation helpers ---------------- */
 function addMessage(convId, role, content, meta = {}) {
+  if (role === 'assistant') {
+    meta.aiGenerated = true;
+    content = rules.safeText(content);
+  }
   const id = uid('msg_');
   db.prepare('INSERT INTO messages (id, conv_id, role, content, meta, created_at) VALUES (?,?,?,?,?,?)').run(id, convId, role, content, JSON.stringify(meta), now());
   db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now(), convId);
@@ -161,6 +166,8 @@ function updateTask(taskId, data, status) {
   db.prepare('UPDATE tasks SET data = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ?').run(JSON.stringify(merged), status || null, now(), taskId);
 }
 function createDoc(userId, { taskId, convId, docType, title, content, sealed = 0 }) {
+  title = rules.mask(title);
+  content = rules.safeText(content);
   const id = uid('doc_');
   db.prepare('INSERT INTO documents (id, user_id, task_id, conv_id, doc_type, title, content, sealed, created_at) VALUES (?,?,?,?,?,?,?,?,?)').run(id, userId, taskId || null, convId || null, docType, title, content, sealed ? 1 : 0, now());
   return db.prepare('SELECT * FROM documents WHERE id = ?').get(id);
@@ -279,7 +286,7 @@ function buildCollectionResponse(user, conv, content, files, options) {
     formCard('form_collection', '确认欠款信息', '请逐项核对欠款方全称、金额、约定付款日期与收款账户，确认后系统将核算利息/违约金并生成催款函与阶梯式催款路径。', fields, '确认信息并生成催款函', 'collection_confirm', { taskId, convId: conv.id }),
     stepsCard('阶梯式催款路径', collectionSteps('facts_ready')),
   ];
-  const manualReview = facts.unpaid >= 500000;
+  const manualReview = rules.needsReview(facts.unpaid);
   if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
   return { intent: 'collection', text, cards, taskId, manualReview };
 }
@@ -362,7 +369,7 @@ function buildFilingForm(user, conv, content, preset = {}) {
         { name: 'facts', label: '事实与理由', type: 'textarea', value: preset.facts || '', placeholder: '简要描述纠纷经过、欠款金额、催告情况等；留空将由 AI 根据金额与案由生成。', required: false },
       ], '生成起诉材料并预审', 'filing_create', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
-  return { intent: 'filing', text: '已进入 AI 全流程线上立案。请核对案件信息，我将生成民事起诉状、证据目录，完成材料预审校验，并模拟人民法院在线服务提交过程。', cards };
+  return { intent: 'filing', manualReview: rules.needsReview(preset.amount || a.unpaid || a.total), text: '已进入 AI 全流程线上立案。请核对案件信息，我将生成民事起诉状、证据目录，完成材料预审校验，并模拟人民法院在线服务提交过程。', cards };
 }
 
 function buildNegotiationForm(user, conv, content, preset = {}) {
@@ -390,7 +397,7 @@ function buildNegotiationForm(user, conv, content, preset = {}) {
       ], '生成《谈判大纲》', 'negotiation_strategy', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
   return {
-    intent: 'negotiation',
+    intent: 'negotiation', manualReview: rules.needsReview(amount),
     text: '已进入电话谈判流程（NegotiationInfoCollectAgent）。请核对并补充下方信息，提交后我将生成包含「身份信息 / 事实陈述 / 法律依据 / 沟通诉求 / 协商底线」的《谈判大纲》；确认大纲并完成“内容 + 联系方式”双重校验后，可发起 AI 外呼并全程录音存档。',
     cards,
   };
@@ -421,36 +428,76 @@ async function buildConsultResponse(user, conv, content, files, options, intentL
     const out = await llmConsult(content, fileText, { deepThink: !!(options && options.deepThink) });
     if (out && out.text) { text = out.text; usedLlm = true; thinking = out.reasoning || ''; deepUsed = !!out.deep; }
   }
-  if (!text) text = legal.consultAnswer(content, files);
+  const baseText = legal.consultAnswer(content, files);
+  if (!text) text = baseText;
   const cards = [
     actionsCard('需要更稳妥的结论？', [
       { label: '发起人工专家审核', action: 'expert_review', question: content.slice(0, 300) },
       { label: '预约律师电话咨询', action: 'goto_consult' },
     ]),
   ];
-  return { intent: intentLabel, text, cards, usedLlm, thinking, deepUsed };
+  return { intent: intentLabel, text, baseText, cards, usedLlm, thinking, deepUsed };
 }
 
 /* ---------------- action handlers ---------------- */
-async function handleAction(kind, user, body) {
-  const convId = body.convId || '';
-  const conv = convId ? db.prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?').get(convId, user.id) : null;
-  const push = (text, cards, metaExtra = {}) => {
-    const msg = conv ? addMessage(conv.id, 'assistant', text, Object.assign({ cards }, metaExtra)) : { id: uid('msg_'), role: 'assistant', content: text, meta: { cards }, createdAt: now() };
-    return { message: msg };
-  };
-
+// 对外动作只信任服务端保存的标的额和外呼联系人，不能用请求中的低金额覆盖。
+function actionContext(kind, user, body) {
+  if (kind === 'filing_submit') {
+    return db.prepare('SELECT amount FROM filings WHERE id = ? AND user_id = ?').get(body.filingId || '', user.id) || {};
+  }
   if (kind === 'collection_confirm') {
-    const taskId = body.taskId;
     const facts = legal.collectionFacts('', [], {
       creditor: body.creditor, debtor: body.debtor, total: Number(body.total), paid: Number(body.paid),
       dueDate: body.dueDate, account: body.account, email: body.email,
     });
     if (body.unpaid != null && body.unpaid !== '') facts.unpaid = Number(body.unpaid);
+    return { facts, amount: facts.unpaid };
+  }
+  if (kind === 'filing_create' || kind === 'lawyer_letter_create') return { amount: body.amount };
+  const task = getTaskData(user.id, body.taskId)?.data || {};
+  if (kind === 'negotiation_strategy') {
+    return {
+      counterpartyName: body.counterpartyName || task.counterpartyName,
+      phone: body.phone || task.phone,
+      amount: body.amount != null && body.amount !== '' ? body.amount : task.unpaid || task.amount,
+    };
+  }
+  const amount = task.unpaid ?? task.amount;
+  if (body.docId && ['collection_send', 'collection_dispatch', 'doc_seal'].includes(kind)) {
+    const doc = db.prepare('SELECT task_id, content FROM documents WHERE id = ? AND user_id = ?').get(body.docId, user.id);
+    const linked = getTaskData(user.id, doc?.task_id)?.data;
+    return {
+      amount,
+      manualReview: rules.needsReview(linked?.unpaid ?? linked?.amount) || !!doc?.content?.startsWith(rules.MANUAL_DRAFT),
+      unmaskedDocument: kind !== 'doc_seal' && !!doc?.content && rules.mask(doc.content) !== doc.content,
+    };
+  }
+  return { ...task, amount };
+}
+
+function actionMessage(user, body, text, cards, extra = {}) {
+  const conv = body.convId && db.prepare('SELECT id FROM conversations WHERE id = ? AND user_id = ?').get(body.convId, user.id);
+  const meta = { cards, aiGenerated: true, ...extra };
+  const content = rules.safeText(text);
+  const message = conv ? addMessage(conv.id, 'assistant', content, meta)
+    : { id: uid('msg_'), role: 'assistant', content, meta, createdAt: now() };
+  return { message };
+}
+
+async function handleAction(kind, user, body, { review, manualReview, context }) {
+  const convId = body.convId || '';
+  const conv = convId ? db.prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?').get(convId, user.id) : null;
+  const prefix = manualReview ? rules.MANUAL_DRAFT + '\n\n' : '';
+  const push = (text, cards, extra) => actionMessage(user, body, prefix + text, cards, { ...extra, manualReview });
+  const draftDoc = doc => createDoc(user.id, { ...doc, content: prefix + doc.content });
+
+  if (kind === 'collection_confirm') {
+    const taskId = body.taskId;
+    const facts = context.facts;
     const bd = playbook.interestBreakdown(facts);
     Object.assign(facts, { interest: bd.interest, penalty: bd.penalty, totalDue: bd.totalDue, interestDetail: bd });
     const text = legal.genCollectionLetter(facts);
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '催款函', title: `催款函 · ${facts.debtor}`, content: text });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '催款函', title: `催款函 · ${facts.debtor}`, content: text });
     if (taskId) advanceFlow(taskId, 'letter_ready', facts, 'letter_ready');
     const summary = `已根据确认信息核算欠款并生成《催款函》：欠款本金 **${legal.fmtMoney(facts.unpaid)} 元**${bd.days ? `，逾期 ${bd.days} 天，逾期利息 ${legal.fmtMoney(bd.interest)} 元、违约金 ${legal.fmtMoney(bd.penalty)} 元，合计应付款项 **${legal.fmtMoney(bd.totalDue)} 元**` : ''}。\n\n建议先执行「首轮友好提醒（邮件 + AI 外呼双轨，本周内结清可享违约金 5% 减免，约 ${legal.fmtMoney(bd.waiver)} 元）」；7 天无回应或明确拒绝的，再升级盖章版律师函。发送前请核对主体、金额与收款账户。`;
     const cards = [
@@ -465,7 +512,7 @@ async function handleAction(kind, user, body) {
         { label: '转 AI 线上立案', action: 'filing_from_task', taskId },
       ]),
     ];
-    if (facts.unpaid >= 500000) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
+    if (manualReview) cards.push(noteCard('高金额复核提示：标的额 ≥ 50 万元，已触发人工复核规则，建议由法务负责人或合作律师复核事实与金额后再发送函件。'));
     return push(summary, cards, { taskId });
   }
 
@@ -475,7 +522,7 @@ async function handleAction(kind, user, body) {
     if (!facts) return { error: '催款任务不存在，请先完成欠款信息确认' };
     const bd = facts.interestDetail;
     const content = playbook.reminderScript(facts, bd);
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '首轮催款提醒', title: `首轮友好提醒（邮件+电话话术） · ${facts.debtor}`, content });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '首轮催款提醒', title: `首轮友好提醒（邮件+电话话术） · ${facts.debtor}`, content });
     advanceFlow(taskId, 'reminder_ready', { reminderDocId: doc.id }, 'reminder_ready');
     const summary = `已生成《首轮友好提醒方案》：包含邮件正文、电话话术、5% 滞纳金减免规则与 D+3 / D+7 跟进节奏。\n\n- 限时减免：本周内一次性结清，可减免违约金 5%（约 ${legal.fmtMoney(bd.waiver)} 元），实际应付 **${legal.fmtMoney(bd.waiverTotal)} 元**；\n- 双轨触达：邮件发送至 ${facts.email || '对方邮箱'}，同时由 AI 外呼模拟法务语气致电经办人，全程录音存档；\n- 通话录音与沟通记录将自动纳入证据链。`;
     const cards = [
@@ -507,7 +554,7 @@ async function handleAction(kind, user, body) {
     ].join('\n');
     addEvidence(user.id, { taskId, name: '首轮提醒邮件发送记录', kind: '送达记录', source: '邮件（演示环境）', content: emailBody });
     const call = playbook.simulateCall({ kind: 'reminder', facts, attitude: body.attitude || '愿意协商' });
-    const callDoc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录 · ${call.callId}`, content: callTranscriptDoc(call, facts) });
+    const callDoc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录 · ${call.callId}`, content: callTranscriptDoc(call, facts) });
     addEvidence(user.id, { taskId, name: `通话录音 ${call.recordingNo}（${call.recordingFile}）`, kind: '通话录音', source: 'AI 外呼系统（演示）', content: call.transcript });
     const nextAt = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
     advanceFlow(taskId, 'reminder_sent', {
@@ -542,7 +589,7 @@ async function handleAction(kind, user, body) {
     const q = quota.consume(user, 'call');
     if (!q.ok) return { error: q.error };
     const call = playbook.simulateCall({ kind: callKind, facts, attitude: body.attitude || '愿意协商' });
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录 · ${call.callId}`, content: callTranscriptDoc(call, facts) });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录 · ${call.callId}`, content: callTranscriptDoc(call, facts) });
     addEvidence(user.id, { taskId, name: `通话录音 ${call.recordingNo}（${call.recordingFile}）`, kind: '通话录音', source: 'AI 外呼系统（演示）', content: call.transcript });
     const stage = callKind === 'letter' ? 'lawyer_letter_sent' : 'reminder_sent';
     advanceFlow(taskId, stage, { lastCall: { callId: call.callId, recordingNo: call.recordingNo, recordingFile: call.recordingFile, durationSec: call.durationSec, attitude: call.attitude, result: call.resultLabel } }, stage);
@@ -570,7 +617,7 @@ async function handleAction(kind, user, body) {
     const facts = taskFacts(user.id, taskId);
     if (!facts) return { error: '催款任务不存在，请先完成欠款信息确认' };
     const text = legal.genLawyerLetter(facts, { firm: body.firm || '北京京诚律师事务所', lawyer: body.lawyer || '周明远 律师' });
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '律师函', title: `律师函 · ${facts.debtor}`, content: text });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '律师函', title: `律师函 · ${facts.debtor}`, content: text });
     advanceFlow(taskId, 'lawyer_letter_ready', { lawyerDocId: doc.id }, 'lawyer_letter_ready');
     const summary = `已按阶梯式催款流程升级至**律师函阶段**：根据此前确认的欠款事实（本金 ${legal.fmtMoney(facts.unpaid)} 元${facts.overdueDays ? `，逾期 ${facts.overdueDays} 天` : ''}）生成《律师函》草稿。\n\n下一步请执行电子签章（消耗 1 次盖章律师函额度），再通过邮件 / EMS 送达并留存送达凭证；仍无果的转 AI 线上立案。`;
     const cards = [
@@ -628,7 +675,7 @@ async function handleAction(kind, user, body) {
       facts.interest = facts.interest || 0;
     }
     const text = legal.genLawyerLetter(facts, { firm: body.firm || '北京京诚律师事务所', lawyer: body.lawyer || '周明远 律师' });
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '律师函', title: `律师函 · ${facts.debtor}`, content: text });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '律师函', title: `律师函 · ${facts.debtor}`, content: text });
     const summary = `已生成《律师函》（合作律所：${body.firm || '北京京诚律师事务所'}，经办律师：${body.lawyer || '周明远 律师'}）。\n\n请先由律师审核事实与诉求，再执行电子签章。系统仅为辅助起草工具，律师函须由合作律所审核署名并盖章后发出。`;
     const cards = [
       docCard(doc, { summary: '律师函草稿（待律所审核盖章）', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
@@ -684,12 +731,12 @@ async function handleAction(kind, user, body) {
     const taskId = body.taskId || '';
     const prev = getTaskData(user.id, taskId);
     const base = prev ? prev.data : {};
-    const amountVal = body.amount != null && body.amount !== '' ? Number(body.amount) : (base.unpaid || base.amount || 0);
+    const amountVal = Number(context.amount || 0);
     const data = {
       scenario: body.scenario || base.scenario || '货款催收',
-      counterpartyName: String(body.counterpartyName || base.counterpartyName || '').trim(),
+      counterpartyName: String(context.counterpartyName || '').trim(),
       counterpartyTitle: body.counterpartyTitle || base.counterpartyTitle || '负责人',
-      phone: String(body.phone || base.phone || '').trim(),
+      phone: String(context.phone || '').trim(),
       amount: amountVal, unpaid: amountVal,
       total: base.total || amountVal, paid: base.paid || 0,
       debtor: base.debtor || body.counterpartyName || '',
@@ -704,7 +751,7 @@ async function handleAction(kind, user, body) {
     const outline = playbook.negotiationOutline(data);
     let tid = taskId;
     if (!tid) tid = createTask(user.id, conv ? conv.id : null, 'negotiation', `电话谈判 · ${data.counterpartyName}`, data);
-    const doc = createDoc(user.id, { taskId: tid, convId: conv ? conv.id : null, docType: '谈判大纲', title: `电话谈判大纲 · ${data.counterpartyName}`, content: outline });
+    const doc = draftDoc({ taskId: tid, convId: conv ? conv.id : null, docType: '谈判大纲', title: `电话谈判大纲 · ${data.counterpartyName}`, content: outline });
     advanceFlow(tid, 'negotiation_ready', Object.assign({}, data, { outlineDocId: doc.id }), 'negotiation_ready');
     const summary = `已通过“内容 + 联系方式”双重校验（联系人：**${data.counterpartyName}**，电话：**${data.phone}**），并生成《电话谈判大纲》：\n\n- 身份信息：我方 vs ${data.counterpartyName}（${data.counterpartyTitle}）\n- 事实陈述：尚欠本金 ${legal.fmtMoney(data.unpaid)} 元${data.overdueDays ? `，逾期 ${data.overdueDays} 天` : ''}\n- 法律依据：《民法典》第 509 / 577 / 579 / 626 / 585 条等\n- 沟通诉求：${data.goal}\n- 协商底线：${data.bottomLine}\n\n请确认大纲内容，确认后即可发起 AI 外呼（按大纲结构化参数拨打、全程录音、支持重复拨打策略）。`;
     const cards = [
@@ -731,7 +778,7 @@ async function handleAction(kind, user, body) {
     if (!q.ok) return { error: q.error };
     const retry = Math.max(1, Number(body.retry) || 1);
     const call = playbook.simulateCall({ kind: 'negotiation', data, attitude: body.attitude || data.attitude, retry });
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录（谈判） · ${call.callId}`, content: callTranscriptDoc(call, data) });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '外呼录音转写', title: `AI 外呼记录（谈判） · ${call.callId}`, content: callTranscriptDoc(call, data) });
     addEvidence(user.id, { taskId, name: `谈判通话录音 ${call.recordingNo}（${call.recordingFile}）`, kind: '通话录音', source: 'AI 外呼系统（演示）', content: call.transcript });
     const calls = (Array.isArray(data.calls) ? data.calls : []).concat([{ callId: call.callId, recordingNo: call.recordingNo, recordingFile: call.recordingFile, durationSec: call.durationSec, attitude: call.attitude, result: call.resultLabel, retry, at: call.startedAt }]);
     advanceFlow(taskId, 'negotiation_called', { calls, lastCall: calls[calls.length - 1], transcript: call.transcript }, 'negotiation_called');
@@ -762,7 +809,7 @@ async function handleAction(kind, user, body) {
     if (!transcript) return { error: '请填写通话转写文本，或先完成一次 AI 外呼' };
     const res = legal.analyzeTranscript(transcript);
     const tid = taskId || createTask(user.id, conv ? conv.id : null, 'negotiation', '电话谈判 · 通话分析', {});
-    const doc = createDoc(user.id, { taskId: tid, convId: conv ? conv.id : null, docType: '通话纪要', title: '通话纪要（谈判沟通）', content: res.minutes });
+    const doc = draftDoc({ taskId: tid, convId: conv ? conv.id : null, docType: '通话纪要', title: '通话纪要（谈判沟通）', content: res.minutes });
     addEvidence(user.id, { taskId: tid, name: '通话录音转写与纪要', kind: '通话记录', source: 'AI 外呼 / 用户上传转写', content: transcript + '\n---\n' + res.minutes });
     advanceFlow(tid, 'negotiation_done', { transcript, minutes: res.minutes }, 'negotiation_done');
     const summary = `已完成通话分析并生成《通话纪要》，转写文本与纪要已写入证据链（含哈希存证）。\n\n关键要点：${res.points.join('；')}\n\n后续行动建议：${res.negative ? '对方明确拒绝沟通 → 建议立即生成盖章版律师函并评估线上立案' : res.positive ? '对方表达协商意愿 → 建议生成书面《还款协议》并请对方 24 小时内确认' : '未获明确承诺 → 建议 48 小时后再次外呼并准备律师函'}。`;
@@ -784,7 +831,7 @@ async function handleAction(kind, user, body) {
     const d = t.data;
     const bd = playbook.interestBreakdown(d);
     const content = playbook.genAgreement(Object.assign({}, d, { unpaid: d.unpaid || d.amount || 0, waiver: bd.waiver, overdueDays: bd.days }));
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '还款协议', title: `还款协议 · ${d.debtor || d.counterpartyName || '对方'}`, content });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '还款协议', title: `还款协议 · ${d.debtor || d.counterpartyName || '对方'}`, content });
     addEvidence(user.id, { taskId, name: '还款协议（电话谈判达成共识）', kind: '协议', source: '电话谈判', content });
     advanceFlow(taskId, 'agreement', { agreementDocId: doc.id }, 'agreement');
     const summary = `已根据电话谈判结果生成书面《还款协议》：确认欠款本金 ${legal.fmtMoney(d.unpaid || d.amount || 0)} 元，约定首期与余款支付期限、减免条件（逾期则减免失效）及违约责任。\n\n请将协议发送对方签署；对方签署后本债权即进入按约履行阶段，如任一期逾期可立即主张全部剩余款项并起诉。`;
@@ -813,8 +860,8 @@ async function handleAction(kind, user, body) {
     let taskId = body.taskId || '';
     if (!taskId) taskId = createTask(user.id, conv ? conv.id : null, 'filing', `线上立案 · ${data.defendant}`, data);
     else updateTask(taskId, data, 'filing_materials_ready');
-    const doc1 = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '起诉状', title: '民事起诉状', content: complaint });
-    const doc2 = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '证据目录', title: '证据目录及证据清单', content: evidenceList });
+    const doc1 = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '起诉状', title: '民事起诉状', content: complaint });
+    const doc2 = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '证据目录', title: '证据目录及证据清单', content: evidenceList });
     const filingId = uid('fil_');
     db.prepare('INSERT INTO filings (id, user_id, task_id, conv_id, court, cause, plaintiff, defendant, amount, status, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
       filingId, user.id, taskId, conv ? conv.id : null, data.court, data.cause, data.plaintiff, data.defendant, data.amount, '待确认提交', JSON.stringify(data), now(), now());
@@ -859,7 +906,7 @@ async function handleAction(kind, user, body) {
       ``,
       `后续请保持手机畅通，查收法院短信或登录人民法院在线服务查看审核结果；如收到补正通知，系统将生成补正任务。`,
     ].join('\n');
-    const doc = createDoc(user.id, { taskId: filing.task_id, convId: conv ? conv.id : null, docType: '立案回执', title: `立案回执 · ${receipt}`, content: receiptText });
+    const doc = draftDoc({ taskId: filing.task_id, convId: conv ? conv.id : null, docType: '立案回执', title: `立案回执 · ${receipt}`, content: receiptText });
     addEvidence(user.id, { taskId: filing.task_id, name: '立案提交回执', kind: '立案回执', source: '人民法院在线服务（演示）', content: receiptText });
     if (filing.task_id) updateTask(filing.task_id, { filingId: filing.id, receiptNo: receipt }, 'filed');
     const steps = [
@@ -886,8 +933,8 @@ async function handleAction(kind, user, body) {
     if (!q.ok) return { error: q.error };
     const res = legal.contractReview(text, stance, focus);
     const taskId = createTask(user.id, conv ? conv.id : null, 'contract', '合同审查 · 在线文本', { stance, focus, score: res.score });
-    const report = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '合同审查报告', title: '合同审查报告', content: res.report });
-    const revised = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '修订版合同', title: '修订版合同（含修订说明）', content: res.revised });
+    const report = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '合同审查报告', title: '合同审查报告', content: res.report });
+    const revised = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '修订版合同', title: '修订版合同（含修订说明）', content: res.revised });
     const summary = `已完成合同审查（立场：${stance}），风险评分 **${res.score}/100**，共识别 ${res.risks.length} 项风险/提示。\n\n已生成《合同审查报告》与《修订版合同》。\n\n> 套餐额度：${quota.quotaNote(q)}。如需针对某一条款进一步提问，可在下方「条款问答」中圈选条款提问。`;
     const cards = [
       docCard(report, { summary: '含风险清单、修改建议与法律依据', actions: [{ label: '预览', action: 'preview_doc', docId: report.id }, { label: '下载 Word', action: 'download_doc', docId: report.id }] }),
@@ -912,13 +959,13 @@ async function handleAction(kind, user, body) {
     if (LLM.enabled()) {
       const t0 = Date.now();
       const llm = await LLM.complete([
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${clause.slice(0, 1500)}\n\n问题：${question || '该条款有什么风险，应如何修改？'}` },
+        { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('contract') },
+        { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${rules.mask(clause).slice(0, 1500)}\n\n问题：${question || '该条款有什么风险，应如何修改？'}` },
       ], { timeout: 25000 });
-      if (llm) { text = llm + '\n\n> 内容由 AI 生成，仅供参考，不构成正式法律意见。'; }
+      if (llm) text = review(llm, answer, clause);
       logLlmCall(user.id, 'contract_qa', 'main', Date.now() - t0, !!llm, !llm);
     }
-    const doc = createDoc(user.id, { taskId: body.taskId || null, convId: conv ? conv.id : null, docType: '条款问答', title: '合同条款问答记录', content: `**选中条款**：${clause}\n\n**问题**：${question || '该条款有什么风险，应如何修改？'}\n\n---\n\n${text}` });
+    const doc = draftDoc({ taskId: body.taskId || null, convId: conv ? conv.id : null, docType: '条款问答', title: '合同条款问答记录', content: `**选中条款**：${clause}\n\n**问题**：${question || '该条款有什么风险，应如何修改？'}\n\n---\n\n${text}` });
     const cards = [
       docCard(doc, { summary: '条款解读、风险识别与修改建议', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
     ];
@@ -935,7 +982,7 @@ async function handleAction(kind, user, body) {
       reason: body.reason, startDate: `${new Date().getFullYear() - Math.max(1, Math.round(Number(body.years) || 1))}年`,
     });
     const taskId = createTask(user.id, conv ? conv.id : null, 'labor', `劳动用工 · ${body.name || '咨询' }`, { salary: body.salary, years: body.years, mode, amount: r.amount });
-    const doc = createDoc(user.id, { taskId, convId: conv ? conv.id : null, docType: '劳动仲裁申请书', title: '劳动仲裁申请书', content: arbitration });
+    const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '劳动仲裁申请书', title: '劳动仲裁申请书', content: arbitration });
     const summary = `### 补偿金测算结果\n\n- 月平均工资：${legal.fmtMoney(body.salary)} 元\n- 工作年限：${body.years} 年（折算补偿月数 N = ${r.n}）\n- 计算类型：${compType}\n- 计发基数：${legal.fmtMoney(r.base)} 元${mode !== '2N' && Number(body.salary) > 90000 ? '（已按当地社平工资三倍封顶示例处理）' : ''}\n- **应得金额：${legal.fmtMoney(r.amount)} 元**（${legal.toChineseAmount(r.amount)}）\n\n已为您生成《劳动仲裁申请书》草稿，请核对入职时间、工资标准与解除事实后使用。\n\n> 以上为示例计算，具体以当地上年度职工月平均工资、实际工资构成与裁审口径为准。`;
     const cards = [
       docCard(doc, { summary: '劳动仲裁申请书草稿', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
@@ -968,7 +1015,7 @@ async function handleAction(kind, user, body) {
 const agents = require('./agents')({
   db, legal, now, uid, parseJson, LLM,
   buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
-  buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction,
+  buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction, actionContext, actionMessage,
 });
 
 /* ---------------- API v1（吾律式） ---------------- */
@@ -976,7 +1023,7 @@ const v1 = require('./v1')({
   db, legal, buildDocx, extractDocxText, now, uid, sha256, parseJson, publicUser,
   createTask, updateTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
   buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
-  buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction, UPLOAD_DIR,
+  buildNegotiationForm, buildLaborForm, buildConsultResponse, UPLOAD_DIR,
   readJson, json, readBody, agents, quota,
 });
 
@@ -1038,7 +1085,7 @@ const server = http.createServer(async (req, res) => {
       if (shareM && method === 'GET') {
         const s = db.prepare('SELECT * FROM shares WHERE id = ?').get(shareM[1]);
         if (!s) return json(res, 404, { error: '分享不存在' });
-        return json(res, 200, { share: { id: s.id, title: s.title, payload: parseJson(s.payload, {}), createdAt: s.created_at } });
+        return json(res, 200, { share: { id: s.id, title: rules.mask(s.title), payload: rules.maskPayload(parseJson(s.payload, {})), createdAt: s.created_at } });
       }
 
       /* ---------- auth required ---------- */
@@ -1178,16 +1225,9 @@ const server = http.createServer(async (req, res) => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         send('meta', { conversationId: conv.id, title: db.prepare('SELECT title FROM conversations WHERE id = ?').get(conv.id).title });
 
-        const intent = legal.detectIntent(content, files);
         let resp;
         try {
-          if (intent === 'collection') resp = buildCollectionResponse(user, conv, content + '\n' + files.map((f) => f.text || '').join('\n'), files, b.options || {});
-          else if (intent === 'contract') resp = buildContractResponse(user, conv, content, files, b.options || {});
-          else if (intent === 'lawyer_letter') resp = buildLawyerLetterForm(user, conv, content);
-          else if (intent === 'filing') resp = buildFilingForm(user, conv, content);
-          else if (intent === 'negotiation') resp = buildNegotiationForm(user, conv, content);
-          else if (intent === 'labor') resp = buildLaborForm(user, conv, content);
-          else resp = await buildConsultResponse(user, conv, content, files, b.options || {}, intent);
+          resp = await agents.runMessage({ user, conv, content, files, options: b.options || {} });
         } catch (err) {
           resp = { intent: 'consult', text: '抱歉，处理过程中出现异常：' + (err && err.message ? err.message : '未知错误') + '。请稍后重试。', cards: [] };
         }
@@ -1195,7 +1235,7 @@ const server = http.createServer(async (req, res) => {
         const chunks = resp.text.match(/[\s\S]{1,18}/g) || [resp.text];
         for (const c of chunks) { send('delta', { text: c }); await sleep(14); }
         for (const card of resp.cards || []) { send('card', { card }); await sleep(60); }
-        const meta = { intent: resp.intent, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, options: b.options || {} };
+        const meta = { intent: resp.intent, trace: resp.trace || [], manualReview: !!resp.manualReview, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, options: b.options || {} };
         const saved = addMessage(conv.id, 'assistant', resp.text, meta);
         send('done', { messageId: saved.id, conversationId: conv.id, title: db.prepare('SELECT title FROM conversations WHERE id = ?').get(conv.id).title });
         return res.end();
@@ -1206,7 +1246,7 @@ const server = http.createServer(async (req, res) => {
       if (actM && method === 'POST') {
         const b = await readJson(req);
         try {
-          const out = await handleAction(actM[1], user, b);
+          const out = await agents.runAction(actM[1], user, b);
           if (out && out.error) return json(res, 400, out);
           return json(res, 200, out);
         } catch (err) {
@@ -1224,7 +1264,7 @@ const server = http.createServer(async (req, res) => {
         const d = db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(docM[1], user.id);
         if (!d) return json(res, 404, { error: '文书不存在' });
         if (docM[2]) {
-          const buf = buildDocx(d.title, d.content);
+          const buf = buildDocx(rules.mask(d.title), rules.safeText(d.content));
           res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(d.title + '.docx')}`, 'Content-Length': buf.length });
           return res.end(buf);
         }
@@ -1254,6 +1294,8 @@ const server = http.createServer(async (req, res) => {
       }
       const payM = pathname.match(/^\/api\/orders\/([\w]+)\/pay$/);
       if (payM && method === 'POST') {
+        const issue = rules.confirmationIssue('pay', (await readJson(req))?.confirmed);
+        if (issue) return json(res, 400, { error: issue });
         const o = db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(payM[1], user.id);
         if (!o) return json(res, 404, { error: '订单不存在' });
         if (o.status === 'paid') return json(res, 200, { order: o, user: publicUser(user), already: true });
@@ -1292,6 +1334,8 @@ const server = http.createServer(async (req, res) => {
       }
       const consPayM = pathname.match(/^\/api\/consultations\/([\w]+)\/pay$/);
       if (consPayM && method === 'POST') {
+        const issue = rules.confirmationIssue('pay', (await readJson(req))?.confirmed);
+        if (issue) return json(res, 400, { error: issue });
         const c = db.prepare('SELECT * FROM consultations WHERE id = ? AND user_id = ?').get(consPayM[1], user.id);
         if (!c) return json(res, 404, { error: '预约不存在' });
         if (c.order_id) db.prepare('UPDATE orders SET status = ?, paid_at = ? WHERE id = ? AND status != ?').run('paid', now(), c.order_id, 'paid');
@@ -1310,7 +1354,7 @@ const server = http.createServer(async (req, res) => {
         if (!c) return json(res, 404, { error: '会话不存在' });
         const id = uid('sh_');
         const msgs = convMessages(c.id).filter((m) => m.id !== b.excludeId);
-        db.prepare('INSERT INTO shares (id, user_id, conv_id, title, payload, created_at) VALUES (?,?,?,?,?,?)').run(id, user.id, c.id, c.title, JSON.stringify({ messages: msgs }), now());
+        db.prepare('INSERT INTO shares (id, user_id, conv_id, title, payload, created_at) VALUES (?,?,?,?,?,?)').run(id, user.id, c.id, rules.mask(c.title), JSON.stringify({ messages: rules.maskPayload(msgs) }), now());
         return json(res, 200, { id, url: `/s/${id}` });
       }
       if (pathname === '/api/apikeys' && method === 'GET') {
@@ -1347,9 +1391,9 @@ const server = http.createServer(async (req, res) => {
     if (sharePage) {
       const s = db.prepare('SELECT * FROM shares WHERE id = ?').get(sharePage[1]);
       if (!s) { res.writeHead(404); return res.end('分享不存在'); }
-      const data = parseJson(s.payload, {});
+      const data = rules.maskPayload(parseJson(s.payload, {}));
       const esc = (x) => String(x || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(s.title)} - 分享</title><style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f5f7fb;margin:0;color:#1f2937}.wrap{max-width:820px;margin:0 auto;padding:32px 16px}.card{background:#fff;border:1px solid #e5eaf2;border-radius:14px;padding:24px;margin-bottom:14px;box-shadow:0 2px 10px rgba(15,40,80,.04)}.role{font-size:12px;color:#6b7280;margin-bottom:8px}.content{white-space:pre-wrap;line-height:1.75;font-size:14px}h1{font-size:20px;color:#234B70}.tip{font-size:12px;color:#8a94a6;text-align:center;margin-top:24px}</style></head><body><div class="wrap"><h1>${esc(s.title)}</h1>${(data.messages || []).map((m) => `<div class="card"><div class="role">${m.role === 'user' ? '用户' : '智数 AI 律师'}</div><div class="content">${esc(m.content)}</div></div>`).join('')}<div class="tip">内容由 AI 生成，仅供参考，不构成正式法律意见 · 智数 AI 律师</div></div></body></html>`;
+      const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(rules.mask(s.title))} - 分享</title><style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f5f7fb;margin:0;color:#1f2937}.wrap{max-width:820px;margin:0 auto;padding:32px 16px}.card{background:#fff;border:1px solid #e5eaf2;border-radius:14px;padding:24px;margin-bottom:14px;box-shadow:0 2px 10px rgba(15,40,80,.04)}.role{font-size:12px;color:#6b7280;margin-bottom:8px}.content{white-space:pre-wrap;line-height:1.75;font-size:14px}h1{font-size:20px;color:#234B70}.tip{font-size:12px;color:#8a94a6;text-align:center;margin-top:24px}</style></head><body><div class="wrap"><h1>${esc(rules.mask(s.title))}</h1>${(data.messages || []).map((m) => `<div class="card"><div class="role">${m.role === 'user' ? '用户' : '智数 AI 律师'}</div><div class="content">${esc(m.content)}</div></div>`).join('')}<div class="tip">内容由 AI 生成，仅供参考，不构成正式法律意见 · 智数 AI 律师</div></div></body></html>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
     }

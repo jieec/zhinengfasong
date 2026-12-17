@@ -9,6 +9,7 @@
  * - genAgreement：达成共识后的书面还款协议
  */
 const legal = require('./legal');
+const rules = require('./rules');
 const { fmtMoney, toChineseAmount, dateStr, LPR } = legal;
 
 const PENALTY_DAILY = 0.0005; // 日万分之五（示例；合同约定优先）
@@ -166,15 +167,7 @@ function simulateCall(opts = {}) {
 
 /* ---------------- 电话谈判 · 信息校验与大纲 ---------------- */
 function negotiationValidate(d = {}) {
-  const name = String(d.counterpartyName || d.counterparty || '').trim();
-  const phone = String(d.phone || '').trim();
-  if (!name || /^对方负责人/.test(name) || name === '待确认') {
-    return '请补充对方联系人真实姓名（内容校验：不能使用“对方负责人”等占位称呼）';
-  }
-  if (!/^1[3-9]\d{9}$/.test(phone) && !/^0\d{2,3}-?\d{7,8}$/.test(phone)) {
-    return '请填写有效的对方联系电话（联系方式校验：11 位手机号或带区号的座机号）';
-  }
-  return '';
+  return rules.negotiationIssues(d).join('；');
 }
 
 function negotiationOutline(d = {}) {

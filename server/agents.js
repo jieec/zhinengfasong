@@ -1,4 +1,5 @@
 'use strict';
+const rules = require('./rules');
 /**
  * 多 Agent 协作运行时（Supervisor 模式，对齐吾律「层叠式混合专家智能体协作」）
  *
@@ -13,7 +14,7 @@ module.exports = function createAgents(deps) {
   const {
     db, legal, now, uid, parseJson, LLM,
     buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
-    buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction,
+    buildNegotiationForm, buildLaborForm, buildConsultResponse, handleAction, actionContext, actionMessage,
   } = deps;
 
   db.exec(`
@@ -119,7 +120,10 @@ module.exports = function createAgents(deps) {
     },
   ];
   const AGENT_MAP = {};
-  AGENTS.forEach((a) => { AGENT_MAP[a.id] = a; });
+  AGENTS.forEach((a) => {
+    if (a.role === 'expert') a.system += '\n' + rules.promptFor(a.id);
+    AGENT_MAP[a.id] = a;
+  });
 
   const INTENT_AGENT = {
     consult: 'consult', family: 'consult', collection: 'collection', contract: 'contract',
@@ -221,7 +225,7 @@ module.exports = function createAgents(deps) {
     let out = null;
     try {
       const raw = await LLM.complete(
-        [{ role: 'system', content: sys }, { role: 'user', content: String(content || '').slice(0, 800) }],
+        [{ role: 'system', content: sys }, { role: 'user', content: rules.mask(content).slice(0, 800) }],
         { model: LLM.smallModel, temperature: 0, maxTokens: 60, timeout: 12000 }
       );
       if (raw) {
@@ -255,23 +259,18 @@ module.exports = function createAgents(deps) {
   }
 
   /* ---------- 复核工具（辩论—校验） ---------- */
-  function moneyTokens(s) {
-    return [...String(s || '').matchAll(/(\d[\d,]*(?:\.\d+)?)\s*元/g)].map((m) => m[1].replace(/,/g, '').replace(/\.00$/, ''));
+  function reviewStep(trace, action, detail, via = 'rule', ms = 0) {
+    const { id, code, name } = AGENT_MAP.review;
+    trace.push({ agent: id, code, name, action, detail: rules.mask(detail), ms, via });
   }
-  function ruleReview(draft, baseText) {
-    const issues = [];
-    const d = String(draft || '');
-    if (!/仅供参考|不构成正式法律意见/.test(d)) issues.push('缺少免责声明');
-    const base = moneyTokens(baseText);
-    if (base.length) {
-      const dn = d.replace(/,/g, '');
-      const uniq = [...new Set(base)].slice(0, 6);
-      const missing = uniq.filter((x) => !dn.includes(x));
-      if (missing.length > Math.max(1, Math.floor(uniq.length / 3))) {
-        issues.push('核算金额未完整保留：' + missing.slice(0, 3).map((x) => x + ' 元').join('、'));
-      }
-    }
-    return issues;
+
+  // 先检查原稿，再对可修复项做确定性处理。事实冲突的文案绝不进入质检模型或最终输出。
+  function checkDraft(trace, draft, base, source) {
+    const issues = rules.reviewText(draft, base, source);
+    if (issues.length) reviewStep(trace, '规则拦截', issues.join('；'));
+    if (issues.some(issue => issue.startsWith('R-005'))) return null;
+    const clean = rules.safeText(draft);
+    return rules.reviewText(clean, base, source).length ? null : clean;
   }
 
   async function llmReview(user, draft, intent) {
@@ -287,7 +286,7 @@ module.exports = function createAgents(deps) {
       if (raw) {
         const m = raw.match(/\{[\s\S]*\}/);
         const j = m ? JSON.parse(m[0]) : null;
-        if (j) out = { pass: !!j.pass, issues: Array.isArray(j.issues) ? j.issues.filter((x) => typeof x === 'string').slice(0, 3) : [] };
+        if (j) out = { pass: j.pass === true, issues: Array.isArray(j.issues) ? j.issues.filter((x) => typeof x === 'string').slice(0, 3) : [] };
       }
     } catch (_) { out = null; }
     logLlm(user && user.id, 'review', 'small', Date.now() - t0, !!out, !out);
@@ -300,18 +299,18 @@ module.exports = function createAgents(deps) {
     const t0 = Date.now();
     const useReason = !!ctx.deepThink && ['consult', 'collection', 'contract', 'negotiation'].includes(agent.id);
     const model = useReason ? LLM.reasoningModel : (agent.modelTier === 'small' ? LLM.smallModel : LLM.mainModel);
-    const sys = (agent.system || `你是${agent.name}。`) + ' 输出中文 Markdown；金额、日期、期限、法条必须与系统给出的结构化结果完全一致，不得改动或编造；结尾必须包含免责声明（“仅供参考，不构成正式法律意见”）。';
+    const sys = agent.system + '\n输出中文 Markdown。';
     const prompt = [
-      `用户原始输入：${String(ctx.content || '').slice(0, 1200)}`,
-      ctx.kbHits && ctx.kbHits.length ? `知识库参考：${ctx.kbHits.map((h) => h.name + '：' + String(h.snippet || '').slice(0, 300)).join('；')}` : '',
-      `系统规则引擎已完成的结构化结果（必须完整保留其中的金额、日期、期限、法条与操作步骤，不得改动数字）：\n${String(ctx.baseText || '').slice(0, 4000)}`,
+      `用户原始输入：${rules.mask(ctx.content).slice(0, 1200)}`,
+      ctx.kbHits && ctx.kbHits.length ? `知识库参考：${ctx.kbHits.map((h) => h.name + '：' + rules.mask(h.snippet).slice(0, 300)).join('；')}` : '',
+      `系统规则引擎已完成的结构化结果（必须完整保留其中的金额、日期、期限、法条与操作步骤，不得改动数字）：\n${rules.mask(ctx.baseText).slice(0, 4000)}`,
       ctx.issues && ctx.issues.length ? `复核意见（请逐条修正，不要遗漏）：\n- ${ctx.issues.join('\n- ')}` : '',
       ctx.issues && ctx.issues.length
         ? '请输出修订后的完整回复（保持原有结构，修正复核意见指出的问题）。'
         : '请以该领域专家身份输出面向用户的专业回复：结论先行，补充风险提示与下一步建议，保留所有核算数字与文书要素。',
     ].filter(Boolean).join('\n\n');
     const out = await LLM.completeFull(
-      [{ role: 'system', content: sys }, { role: 'user', content: prompt }],
+      [{ role: 'system', content: sys }, { role: 'user', content: rules.mask(prompt) }],
       { model, temperature: 0.2, maxTokens: 1500, timeout: useReason ? 90000 : 45000, thinking: useReason }
     );
     const ok = !!(out && out.content);
@@ -345,7 +344,7 @@ module.exports = function createAgents(deps) {
     if (kbHits.length) {
       trace.push({
         agent: agentId, code: agent.code, name: agent.name, action: '调用工具 · 知识库检索',
-        detail: `命中 ${kbHits.length} 条：${kbHits.map((h) => h.name).join('、')}`, ms: 0, via: 'tool',
+        detail: `命中 ${kbHits.length} 条：${kbHits.map((h) => rules.mask(h.name)).join('、')}`, ms: 0, via: 'tool',
       });
       if (intent === 'consult' || intent === 'family') {
         kbHits.forEach((h) => contextFiles.push({ name: '知识库 · ' + h.name, text: h.snippet }));
@@ -388,7 +387,8 @@ module.exports = function createAgents(deps) {
     }
     resp.intent = resp.intent || intent;
 
-    const ruleText = String(resp.text || '');
+    const ruleText = rules.mask(resp.baseText ?? resp.text);
+    delete resp.baseText;
     let usedLlm = !!resp.usedLlm;
     let thinking = resp.thinking || '';
     let deepUsed = !!resp.deepUsed;
@@ -412,61 +412,39 @@ module.exports = function createAgents(deps) {
       ms: Date.now() - tAgent, via: usedLlm ? 'llm' : 'rule',
     });
 
-    /* ReviewAgent：辩论—校验（规则检查 + 小模型质检；有异议退回专家修订，再复核） */
-    const review = AGENT_MAP.review;
-    const tRev = Date.now();
-    const baseForReview = isConsult ? ruleText : ruleText;
-    let issues = ruleReview(resp.text, baseForReview);
-    let reviewVia = 'rule';
-    if (LLM && LLM.enabled() && usedLlm) {
-      const lr = await llmReview(user, resp.text, resp.intent);
-      if (lr) {
-        reviewVia = 'llm';
-        if (lr.issues && lr.issues.length) issues = [...new Set(issues.concat(lr.issues))];
+    const source = isConsult || intent === 'contract' ? rules.mask(content) : '';
+    let approved = checkDraft(trace, resp.text, ruleText, source);
+    let revise = [];
+    if (usedLlm && !approved) {
+      revise = ['R-005 严格保留核算金额与日期，不增加未核实数字'];
+    } else if (usedLlm && approved) {
+      const start = Date.now();
+      const extra = await llmReview(user, approved, resp.intent);
+      if (extra && (!extra.pass || extra.issues.length)) {
+        revise = extra.issues.length ? extra.issues : ['模型质检未通过'];
+        reviewStep(trace, '补充质检异议', revise.join('；'), 'llm', Date.now() - start);
+        approved = null;
       }
     }
-    if (issues.length) {
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '提出异议（辩论—校验）',
-        detail: issues.slice(0, 3).join('；'), ms: Date.now() - tRev, via: reviewVia,
-      });
-      let fixed = null;
-      let reviseVia = 'rule';
-      if (LLM && LLM.enabled() && usedLlm && !isConsult) {
-        const rv = await expertGenerate(user, agent, { content, baseText: ruleText, draft: resp.text, issues, deepThink: false });
-        if (rv && rv.text) {
-          const still = ruleReview(rv.text, baseForReview);
-          if (still.length < issues.length) { fixed = rv.text; reviseVia = 'llm'; }
-        }
-      }
-      if (!fixed) {
-        fixed = String(resp.text || '');
-        if (!/仅供参考|不构成正式法律意见/.test(fixed)) fixed += '\n\n> 内容由 AI 生成，仅供参考，不构成正式法律意见；重要事项建议咨询专业律师或发起人工专家审核。';
-      }
-      resp.text = fixed;
-      trace.push({
-        agent: agentId, code: agent.code, name: agent.name, action: '按复核意见修订',
-        detail: `处理 ${issues.length} 项复核意见（${reviseVia === 'llm' ? '模型修订' : '规则修订'}）`, ms: 0, via: reviseVia,
-      });
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '复核通过',
-        detail: '修订稿已通过合规校验', ms: 0, via: 'rule',
-      });
-    } else {
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '合规校验（辩论—校验）',
-        detail: `法条引用已核对 · 核算金额一致 · 免责声明已包含${reviewVia === 'llm' ? ' · 小模型质检通过' : ''}`,
-        ms: Date.now() - tRev, via: reviewVia,
-      });
+    if (!approved && revise.length && !isConsult) {
+      const revision = await expertGenerate(user, agent, { content, baseText: ruleText, issues: revise, deepThink: false });
+      if (revision) approved = checkDraft(trace, revision.text, ruleText, source);
+      thinking = '';
     }
+    if (!approved) {
+      thinking = '';
+      approved = rules.safeText(ruleText);
+      reviewStep(trace, '退回规则模板', '生成稿未通过复核，已使用规则模板');
+    }
+    resp.text = approved;
     if (resp.manualReview) {
-      trace.push({
-        agent: 'review', code: review.code, name: review.name, action: '人工复核触发',
-        detail: '标的额 ≥ 50 万元的高风险案件，已标记转人工复核', ms: 0, via: 'rule',
-      });
+      resp.text = rules.MANUAL_DRAFT + '\n\n' + resp.text;
+      reviewStep(trace, '人工复核触发', 'R-008 标的额 ≥ 50 万元，未复核前只出草稿');
+    } else {
+      reviewStep(trace, '确定性复核完成', '已校验金额、日期、AI 标识、免责声明与个人信息');
     }
 
-    return { ...resp, trace, thinking, agent: agentId, agentCode: agent.code, kbHits: kbHits.map((h) => h.name) };
+    return { ...resp, trace, thinking: rules.mask(thinking), agent: agentId, agentCode: agent.code, kbHits: kbHits.map((h) => rules.mask(h.name)) };
   }
 
   /* ---------- 动作：路由 Agent 分发 → 对应专家 Agent 执行 ---------- */
@@ -477,11 +455,21 @@ module.exports = function createAgents(deps) {
     const trace = [
       { agent: 'router', code: AGENT_MAP.router.code, name: AGENT_MAP.router.name, action: '动作分发', detail: kind, ms: 0, via: 'rule' },
     ];
-    const out = await handleAction(kind, user, body);
-    trace.push({
-      agent: agentId, code: agent.code, name: agent.name, action: '执行动作',
-      detail: kind, ms: Date.now() - t0, via: 'rule',
-    });
+    const context = actionContext(kind, user, body);
+    const { manualReview, notice, stops } = rules.checkAction(kind, body.confirmed, context);
+    if (notice && !stops.length) reviewStep(trace, '人工复核触发', notice);
+    let out;
+    if (stops.length) {
+      reviewStep(trace, '规则拦截', stops.join('；'));
+      out = actionMessage(user, body, stops.join('；'), [], { manualReview, draft: true });
+    } else {
+      const review = (draft, base, source) => checkDraft(trace, draft, rules.mask(base), rules.mask(source)) || rules.safeText(base);
+      out = await handleAction(kind, user, body, { review, manualReview, context });
+      trace.push({
+        agent: agentId, code: agent.code, name: agent.name, action: '执行动作',
+        detail: kind, ms: Date.now() - t0, via: 'rule',
+      });
+    }
     if (out && out.message) {
       const m = out.message;
       const meta = Object.assign({}, m.meta || {}, { trace });
