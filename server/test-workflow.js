@@ -37,7 +37,8 @@ const terms = { firstPay: 42000, firstDate: '2027-02-01', restDate: '2027-04-01'
 const checkMoney = d => assert.deepEqual([d.total, d.paid, d.unpaid], [120000, 20000, 100000]);
 const confirmed = { confirmed: true };
 const types = m => m.meta.cards.map(c => c.type);
-const buttons = m => m.meta.cards.flatMap(c => c.type === 'actions' ? c.buttons : []);
+const human = m => m.meta.cards.flatMap(c => c.buttons || []).find(b => b.action === 'expert_review');
+const buttons = m => m.meta.cards.flatMap(c => c.type === 'actions' ? c.buttons.filter(b => b.action !== 'expert_review') : []);
 const field = (m, name) => m.meta.cards.find(c => c.type === 'form').fields.find(f => f.name === name);
 function checkCards(m, step) {
   const rank = { form: 0, actions: 1, note: 2, steps: 2, deliverable: 3 };
@@ -57,8 +58,8 @@ function checkStage(m, stage) {
   const allowed = {
     facts_confirmed: ['collection_remind', 'negotiation_from_task'],
     reminder_ready: ['collection_call', 'collection_dispatch'],
-    reminder_sent: ['collection_letter', 'negotiation_from_task'],
-    letter_ready: ['collection_send'], letter_sent: ['collection_escalate', 'negotiation_from_task'],
+    reminder_sent: ['collection_document_confirm', 'collection_letter', 'negotiation_from_task'],
+    letter_ready: ['collection_send'], open: ['collection_document_confirm'], letter_sent: ['collection_document_confirm','collection_escalate', 'negotiation_from_task'],
     lawyer_letter_ready: ['workflow_review'], lawyer_letter_reviewed: ['doc_seal'],
     lawyer_letter_sealed: ['collection_send'], lawyer_letter_sent: ['filing_from_task'],
     filing_materials_ready: ['filing_submit'], negotiation_ready: ['negotiation_call'],
@@ -69,7 +70,7 @@ function checkStage(m, stage) {
   for (const b of buttons(m)) assert(valid.includes(b.action), stage + ' 不应出现 ' + b.action);
 }
 function checkRetry(m, action, fields) {
-  assert.deepEqual(types(m), ['form']);
+  assert.deepEqual(types(m), human(m) ? ['form','actions'] : ['form']);
   const card = m.meta.cards[0];
   assert.equal(card.action, action);
   assert.deepEqual(card.fields.filter(f => f.error).map(f => f.name).sort(), fields.sort());
@@ -103,6 +104,11 @@ async function run() {
     assert(m.content.includes('合同总额 120,000.00 元，已付 20,000.00 元，尚欠 100,000.00 元，付款日期 待确认'));
     assert.match(m.content, /下面几个问题能帮您制定.*方案.*暂不提供/);
     assert.match(m.content, /联系电话/);
+    assert.match(m.content, /暂定核算[\s\S]*合同总额 − 已付 = 尚欠[\s\S]*120,000.00 元 − 20,000.00 元 = 100,000.00 元/);
+    assert.equal(field(m,'scenarioChoice').options.length, 3);
+    assert(!m.meta.thinking);
+    assert(m.meta.trace.every(t => Array.isArray(t.ruleIds) && Array.isArray(t.checks) && t.tier && t.ms >= 0 && Array.isArray(t.fields)));
+    assert(m.meta.trace.some(t => t.checks.some(x => x.includes('R-005'))));
     assert.match(card.intake.label, /上传材料（选填）/);
     const radio = card.fields.filter(f => f.type === 'radio');
     const expected = collecting ? [
@@ -143,6 +149,21 @@ async function run() {
     const row = getTask(id);
     const d = data(id);
     checkStage(m, row.status);
+    if (['collection_dispatch','negotiation_call','doc_seal','filing_submit'].includes(kind)) {
+      const timeline = meta.cards.find(c => c.type === 'steps' && c.title.includes('模拟执行记录'));
+      assert(timeline, kind);
+      const sequence = timeline.steps.map(s => s.label).join(' → ');
+      assert.match(sequence, /^准备中 → 执行中 → (已完成|部分完成) → 等待回执/);
+      if (kind === 'collection_dispatch') {
+        assert.match(sequence, /无回复.*D\+3.*D\+7.*部分回复.*拒绝/);
+        assert(sequence.includes(d.schedule.reminder) && sequence.includes(d.schedule.escalation));
+        if (row.status !== 'reminder_sent') assert.match(sequence, /部分完成/);
+      }
+    }
+    if (['collection_remind','negotiation_strategy','negotiation_analyze'].includes(kind) && !meta.incomplete) {
+      const note = meta.cards.find(c => c.type === 'note');
+      assert.match(note.text, /^\*\*.*\*\*\n依据 .*R-005[\s\S]*测算 · 截至 \d{4}-\d\d-\d\d[\s\S]*合同总额 − 已付 = 尚欠[\s\S]*风险提示[\s\S]*下一步[^？]*？$/);
+    }
     assert.equal(row.status, d.flow.stage);
     assert.equal(row.status, d.flow.history.at(-1).stage);
     if (d.total === facts.total || d.unpaid === facts.unpaid) checkMoney(d);
@@ -182,6 +203,7 @@ async function run() {
     const badPhone = await action('collection_confirm', c, { ...facts, phone: '' });
     checkRetry(badPhone, 'collection_confirm', ['phone']);
     assert.match(badPhone.content, /R-010/);
+    assert(human(badPhone), '连续规则拦截须提供人工入口');
     assert.equal(field(badPhone, 'paid').value, facts.paid);
     assert.equal(getTask(c).status, 'facts_ready');
     await action('collection_dispatch', c, confirmed, /阶段/);
@@ -192,9 +214,14 @@ async function run() {
   assert.match(selection.content, /请补充具体付款日期.*协商.*电话谈判/);
   assert.equal(data(c).dueDate, '');
   assert.deepEqual(types(selection), ['actions']);
-  assert.deepEqual(buttons(selection).map(b => b.action), ['collection_remind', 'negotiation_from_task']);
+  assert.deepEqual(buttons(selection).map(b => b.plan || b.action), ['A','B','C','negotiation_from_task']);
+  assert.match(selection.content, /最终提取清单[\s\S]*温和催款[\s\S]*律师函升级[\s\S]*立案准备[\s\S]*推荐 A/);
+  assert.doesNotMatch(selection.content, /成功率|服务费/);
+  if (!live) await action('collection_remind', c, {}, /选择/);
   assert.equal(data(c).letterDocId, undefined);
-  const prepared = await action('collection_remind', c);
+  const prepared = await action('collection_remind', c, { plan: 'C' });
+  assert.equal(data(c).plan, 'C');
+  assert.equal(getTask(c).status,'reminder_ready');
   if (live) console.log('REPORT', JSON.stringify(prepared.meta.trace));
   assert.deepEqual(types(prepared), ['actions', 'note', 'steps', 'deliverable']);
   assert.match(prepared.meta.cards[1].text, /核算摘要[\s\S]*100,000/);
@@ -221,7 +248,34 @@ async function run() {
     assert.equal(count(), n);
     assert.equal(used('call'), 1);
   }
-  await action('collection_letter', c);
+  async function twice(kind, id, body = {}) {
+    const view = await action(kind, id, body);
+    const task = view.meta.taskId;
+    const field = kind === 'collection_letter' ? 'letterDocId' : 'lawyerDocId';
+    const first = buttons(view)[0];
+    assert.match(view.content, /基本信息清单[\s\S]*收件地址 待提供/);
+    assert.equal(first.action,'collection_document_confirm');
+    assert(!data(task)[field]);
+    if (!live) {
+      await action(first.action,task,{version:first.version},/当前版本/);
+      await action(first.action,task,{version:'forged',confirmed:true},/当前版本/);
+    }
+    const secondView = await action(first.action,task,{version:first.version,confirmed:true});
+    const second = buttons(secondView)[0];
+    assert.equal(view.content.split('\n\n')[0],secondView.content.split('\n\n')[0]);
+    assert.notEqual(first.version,second.version);
+    assert(!data(task)[field]);
+    if (!live) {
+      await action(first.action,task,{version:first.version,confirmed:true,nonce:1},/当前版本/);
+      assert(!data(task)[field]);
+    }
+    await action(second.action,task,{version:second.version,confirmed:true});
+    assert(data(task)[field]);
+    assert.equal(data(task).checklist,null);
+    assert.match(content(data(task)[field]), /收件地址：________/);
+    return task;
+  }
+  await twice('collection_letter', c);
   const letter = data(c).letterDocId;
   if (!live) {
     await action('collection_dispatch', c, { ...dispatch, priorCallId: 'stale' }, /阶段/);
@@ -229,7 +283,8 @@ async function run() {
     assert.equal(buttons(stale).length, 0);
   }
   await action('collection_send', c, { ...dispatch, docId: letter });
-  await action('collection_escalate', c);
+  await twice('collection_escalate', c);
+  console.log('PASS 暂定核算、方案 C 不跳步、正式函及律师函双重确认与版本绑定');
   const lawyer = data(c).lawyerDocId;
   for (const id of [dispatch.docId, data(c).channels.phone.docId, letter, lawyer]) {
     assert(content(id).includes(legal.fmtMoney(100000)));
@@ -353,9 +408,12 @@ async function run() {
   assert(!legal.analyzeTranscript('我方：我承诺还款10万元\n对方：考虑一下').consensus.explicit);
   assert.deepEqual(legal.analyzeTranscript('对方：我承诺支付4.2万元，余款58,000元').consensus.amounts, [42000, 58000]);
   console.log('PASS 协议发送不串阶段、缺转写停留、拒绝及我方建议不构成共识');
+  console.log('PASS 报告结论、规则依据、测算、风险与单问，播报序列和折叠摘要字段');
   const partial = (await message('请催款，合同总额12万元，已付2万元，尚欠10万元')).taskId;
-  await action('collection_confirm', partial, { ...facts, dueDate: '2025-01-01' });
-  await action('collection_remind', partial);
+  await action('collection_confirm', partial, { ...facts, debtCause: '货物买卖', paymentAgreement: '有明确约定', dueDate: '2025-01-01' });
+  const gentle = await action('collection_remind', partial, { plan: 'A' });
+  assert.equal(data(partial).plan, 'A');
+  assert.match(gentle.meta.cards[1].text, /以实际凭证\/法院认定为准/);
   const incomplete = { ...dispatch, docId: data(partial).reminderDocId, attitude: '未接通' };
   await action('collection_dispatch', partial, incomplete);
   assert.equal(getTask(partial).status, 'reminder_ready');
@@ -377,7 +435,7 @@ async function run() {
   assert.equal(data(emailFailure).contact, facts.contact);
   assert.equal(data(emailFailure).creditor, facts.creditor);
   await action('collection_confirm', emailFailure, { account: facts.account, email: facts.email, phone: facts.phone });
-  await action('collection_remind', emailFailure);
+  await action('collection_remind', emailFailure, { plan: 'A' });
   const send = { ...dispatch, docId: data(emailFailure).reminderDocId };
   db.exec("CREATE TEMP TRIGGER fail_mail BEFORE INSERT ON evidence WHEN NEW.name='首轮提醒邮件' BEGIN SELECT RAISE(ABORT, 'mail'); END");
   const bounced = await action('collection_dispatch', emailFailure, send);
@@ -399,7 +457,7 @@ async function run() {
   db.prepare("UPDATE usage_quota SET used=5 WHERE kind='call'").run();
   const limited = (await message('请催款，合同总额12万元，已付2万元，尚欠10万元')).taskId;
   await action('collection_confirm', limited, facts);
-  await action('collection_remind', limited);
+  await action('collection_remind', limited, { plan: 'A' });
   const noQuota = await action('collection_dispatch', limited, { ...dispatch, docId: data(limited).reminderDocId });
   assert(data(limited).channels.email.sent);
   assert.match(data(limited).channels.phone.error, /额度|权益/);
@@ -420,9 +478,11 @@ async function run() {
   checkRetry(await action('collection_confirm', personal, { ...proposed, debtCauseOther: '' }), 'collection_confirm', ['debtCauseOther']);
   const refused = await action('collection_confirm', personal, proposed);
   assert.match(refused.content, /正式催款函、律师函/);
-  assert.deepEqual(buttons(refused).map(b => b.action), ['collection_remind','negotiation_from_task']);
+  assert.deepEqual(buttons(refused).map(b => b.plan || b.action), ['A','B','C','negotiation_from_task']);
   const linkedForm = await action('negotiation_from_task', personal);
-  const plan = await action('collection_remind', personal);
+  const plan = await action('collection_remind', personal, { plan: 'B' });
+  assert(human(plan));
+  assert.equal(data(personal).plan, 'B');
   assert.match(plan.meta.cards[1].text, /欠款成因：技术咨询费.*利息起算需另行确认/);
   const p = data(personal);
   assert.equal(p.interestDetail.days, 0);
@@ -453,8 +513,59 @@ async function run() {
   assert.deepEqual(data(skipped).files, ['付款凭证.txt']);
   console.log('PASS 全跳过仍校验联系方式、材料冲突保留输入并逐项确认、跳过项记待补充');
   convId = (await post('conversations')).conversation.id;
+  // 不使用真实证件或外部存储。口述、材料与用户确认分别保留口径。
+  const abnormalFile = 'file_anomaly';
+  db.prepare('INSERT INTO files (id,user_id,name,mime,size,text,path,created_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run(abnormalFile, getTask(skipped).user_id, '合同.txt', 'text/plain', 100,
+      '债务人：青云贸易有限公司，合同总额14万元，已付3万元，付款日期2025年5月2日，身份证号：12345', '', Date.now());
+  async function ask(content, fileIds = []) {
+    convId = (await post('conversations')).conversation.id;
+    return (await post('conversations/' + convId + '/messages', { content, fileIds })).assistant_message;
+  }
+  const conflict = await ask('请催款，债务人：蓝川贸易有限公司，合同总额12万元，已付2万元，付款日期2025年3月1日', [abnormalFile]);
+  const alerts = conflict.meta.cards[0].intake.alerts.join(' ');
+  for (const match of ['付款日期不一致','证件号格式异常','合同总额不一致','债务人不一致']) assert(alerts.includes(match), match);
+  assert(!alerts.includes('12345'));
+  assert.match(conflict.content,/暂定核算/);
+  const corrected = { ...facts, total: 140000, paid: 30000, unpaid: 110000, debtor: '青云贸易有限公司', dueDate: '2025-05-02' };
+  const id = conflict.meta.taskId;
+  assert.match((await action('collection_confirm',id,corrected)).content,/R-001/);
+  assert.equal(getTask(id).status,'facts_ready');
+  const revised = await action('collection_confirm',id,{ ...corrected, excludeInvalidId: true });
+  assert.match(revised.content,/已按确认值重算[\s\S]*140,000.00 元 − 30,000.00 元 = 110,000.00 元[\s\S]*120,000.00 元 → 140,000.00 元/);
+  assert.equal(data(id).unpaid,110000);
+  assert.match(revised.content,/暂按.*待确认/);
+  console.log('PASS 四类异常、证件号排除确认、暂定重算和差异、保守情形标注');
+  const directId = await twice('lawyer_letter_create', '', { creditor: facts.creditor, debtor: facts.debtor,
+    amount: 80000, email: facts.email, account: '' });
+  assert.match(data(directId).verifiedLists[0].text,/已付 待提供/);
+  assert.match(content(data(directId).lawyerDocId), /收款账户 ________/);
+  console.log('PASS 独立律师函双重确认、可选字段留空');
+  for (const question of ['什么是欠款催告？','民法典第五百七十七条是什么？','有无欠款类案？']) {
+    const answer = await ask(question);
+    assert.equal(answer.meta.intent,'consult');
+    assert(!types(answer).includes('form'));
+    assert.match(answer.content,/^\*\*结论[\s\S]*依据[\s\S]*适用提示[\s\S]*下一步建议[\s\S]*仅供参考/);
+  }
+  const known = await ask('请催款，合同总额12万元，已付2万元，付款日期2025年5月2日');
+  assert.doesNotMatch(known.content,/暂定核算/);
+  const clarify = await ask('我遇到欠款纠纷怎么办？');
+  assert.equal(clarify.meta.cards[0].action,'consult_clarify');
+  const help = await ask('请转真人律师');
+  const apply = human(help);
+  assert(apply);
+  const ticket = await post('actions/expert_review', { convId, question: apply.question });
+  const againTicket = await post('actions/expert_review', { convId, question: apply.question });
+  assert.equal(ticket.reviewId,againTicket.reviewId);
+  assert.equal(db.prepare('SELECT status FROM expert_reviews WHERE id=?').get(ticket.reviewId).status,'pending');
+  console.log('PASS 直答与案情分流、主动转人工仅登记、待分配工单复用');
+
   const high = await action('negotiation_strategy', '', { ...strategy, total: 520000, amount: 500000, unpaid: 500000 });
+  assert(human(high));
   const h = high.meta.taskId;
+  const entry = await post('actions/expert_review', { convId, taskId: h });
+  assert.equal(entry.reviewId, data(h).reviewId);
+  assert.match(entry.message.content,/待分配/);
   const highCall = { ...confirmed, outlineDocId: data(h).outlineDocId, amount: 1, expertApproved: true };
   assert.match((await action('negotiation_call', h, highCall)).content, /R-008/);
   decide(db, data(h).reviewId, 'approve', '林专家');

@@ -139,7 +139,6 @@ module.exports = function createV1(ctx) {
     const meta = m.meta || {};
     const events = [];
     if (meta.trace && meta.trace.length) events.push({ event: 'trace', data: { trace: meta.trace } });
-    if (meta.thinking) events.push({ event: 'thinking', data: { text: meta.thinking } });
     const text = String(m.content || '');
     const chunks = text.match(/[\s\S]{1,8}/g) || [];
     for (const c of chunks) events.push({ event: 'delta', data: { text: c } });
@@ -373,12 +372,11 @@ module.exports = function createV1(ctx) {
           resp = { intent: 'consult', text: '抱歉，处理过程中出现异常：' + (err && err.message ? err.message : '未知错误') + '。请稍后重试。', cards: [], trace: [] };
         }
         const trace = resp.trace || [];
-        const meta = { intent: resp.intent, manualReview: !!resp.manualReview, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, trace, thinking: resp.thinking || '' };
+        const meta = { intent: resp.intent, manualReview: !!resp.manualReview, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, trace, thinking: '' };
         const saved = addMessage(conv.id, 'assistant', resp.text, meta);
         agents.saveRun({ userId: user.id, convId: conv.id, msgId: saved.id, intent: resp.intent, via: (trace[0] && trace[0].via) || 'rule', trace });
         const events = [];
         if (trace.length) events.push({ event: 'trace', data: { trace } });
-        if (resp.thinking) events.push({ event: 'thinking', data: { text: resp.thinking } });
         const chunks = resp.text.match(/[\s\S]{1,6}/g) || [];
         for (const c of chunks) events.push({ event: 'delta', data: { text: c } });
         for (const card of resp.cards || []) events.push({ event: 'card', data: { card } });
@@ -462,7 +460,7 @@ module.exports = function createV1(ctx) {
         else if (['.txt', '.md', '.markdown', '.json', '.csv', '.html', '.htm'].includes(ext)) text = buf.toString('utf8').slice(0, 200000);
         db.prepare('INSERT INTO files (id, user_id, name, mime, size, text, path, created_at) VALUES (?,?,?,?,?,?,?,?)').run(id, user.id, name, mime, buf.length, text, fp, now());
         return ok(res, { file: { id, name, size: buf.length, mime, hasText: text.length > 0, textPreview: text.slice(0, 200),
-          ...(b.intake === true ? require('./intake').material({ id, name, text }) : {}) } });
+          ...(b.intake === true ? require('./intake').preview({ id, name, text }, b.baseline || {}) : {}) } });
       }
       const fileM = pathname.match(/^\/api\/v1\/files\/([\w]+)$/);
       if (fileM && method === 'GET') {

@@ -207,6 +207,7 @@ function genCollectionLetter(f, opts = {}) {
     `## 催 款 函`,
     ``,
     `${f.debtor}：`,
+    `收件地址：${f.address || "________"}`,
     ``,
     `　　关于${salutation(f)}拖欠我方款项事宜，现函告如下：`,
     ``,
@@ -217,7 +218,7 @@ function genCollectionLetter(f, opts = {}) {
     !f.dueDate || !f.overdueDays ? '　　三、请核对本金并支付至以下账户：' : `　　三、请${salutation(f)}于收到本函之日起 7 日内，将上述欠款及逾期利息（暂计至本函发出之日为人民币 ${fmtMoney(f.interest)} 元${f.penalty ? `，违约金暂计人民币 ${fmtMoney(f.penalty)} 元` : ''}，此后按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止）支付至以下账户：`,
     ``,
     `　　户名：${f.creditor}`,
-    `　　开户行：${f.account}`,
+    `　　收款账户：${f.account || '________'}`,
     `　　备注：请注明 ${f.contractNo || ''}“款项”`,
     ``,
     `　　四、如${salutation(f)}逾期仍不履行付款义务，我方将依法采取包括但不限于委托律师发送律师函、申请财产保全、向人民法院提起诉讼、申请强制执行等法律措施，由此产生的诉讼费、保全费、律师费、差旅费等实现债权的费用将由${salutation(f)}承担。`,
@@ -247,6 +248,7 @@ function genLawyerLetter(f, opts = {}) {
     `编号：律函字〔${new Date().getFullYear()}〕第 ${String(Math.floor(Math.random() * 900) + 100)} 号`,
     ``,
     `${f.debtor}：`,
+    `收件地址：${f.address || "________"}`,
     ``,
     `　　${firm}接受${f.creditor}（以下简称“委托人”）的委托，指派${lawyer}（执业证号：${license}）就${salutation(f)}拖欠委托人款项一事，根据《中华人民共和国民法典》《中华人民共和国民事诉讼法》及相关法律规定，特向${salutation(f)}致函如下：`,
     ``,
@@ -258,7 +260,7 @@ function genLawyerLetter(f, opts = {}) {
     ``,
     `　　三、函告事项`,
     !f.dueDate || !f.overdueDays ? `　　1. 请核对本金人民币 ${fmtMoney(f.unpaid)} 元，付款日期：${f.dueDate || '待确认'}。` : `　　1. 请${salutation(f)}于收到本函之日起 7 日内，向委托人支付所欠款项人民币 ${fmtMoney(f.unpaid)} 元及逾期付款利息（暂计人民币 ${fmtMoney(f.interest)} 元，此后按一年期 LPR 计算至实际清偿之日止）；`,
-    `　　2. 付款账户：户名 ${f.creditor}，开户行 ${f.account}；`,
+    `　　2. 付款账户：户名 ${f.creditor}，收款账户 ${f.account || '________'}；`,
     `　　3. 如${salutation(f)}逾期仍不履行，本所将根据委托人授权，依法向人民法院提起诉讼并申请财产保全，届时${salutation(f)}除应支付上述款项外，还需承担诉讼费、保全费、律师费、差旅费等全部实现债权的费用，并可能因未履行生效判决被纳入失信被执行人名单、限制高消费，对${salutation(f)}经营及信用造成不利影响。`,
     ``,
     `　　四、声明`,
@@ -291,7 +293,7 @@ function genComplaint(data) {
     ``,
     `诉讼请求：`,
     `1. 判令被告向原告支付${data.claimSubject || '欠款'}人民币 ${fmtMoney(amount)} 元（${toChineseAmount(amount)}）；`,
-    data.paymentAgreement === '没有书面约定' ? '2. 利息起算需另行确认，暂不主张具体逾期费用。' : data.dueDate ? `2. 判令被告向原告支付逾期付款利息（以 ${fmtMoney(amount)} 元为基数，自 ${data.dueDate || '应付款之日'} 起，按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止，暂计至起诉之日为人民币 ${fmtMoney(data.interest || 0)} 元）；` : '2. 应付款日期待确认，暂不主张具体逾期费用。',
+    data.principalOnly || data.paymentAgreement === '没有书面约定' ? '2. 利息起算需另行确认，暂不主张具体逾期费用。' : data.dueDate ? `2. 判令被告向原告支付逾期付款利息（以 ${fmtMoney(amount)} 元为基数，自 ${data.dueDate || '应付款之日'} 起，按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止，暂计至起诉之日为人民币 ${fmtMoney(data.interest || 0)} 元）；` : '2. 应付款日期待确认，暂不主张具体逾期费用。',
     `3. 判令被告承担本案诉讼费、保全费及原告为实现债权支出的律师费；`,
     `4. 本案诉讼费用由被告承担。`,
     ``,
@@ -685,21 +687,23 @@ function consultAnswer(text, files = []) {
     steps: ['梳理事件经过、关键时间节点与涉及主体；', '收集合同、付款、沟通记录等证据；', '评估协商、投诉、仲裁、诉讼的可行性与成本；', '必要时咨询专业律师或申请法律援助。'],
     risk: '本回答由 AI 生成，仅供参考，不构成正式法律意见；涉及重大权益请咨询执业律师。',
   };
-  const lines = [];
-  lines.push(`## ${topic.title} · 法律分析`);
-  lines.push('');
-  lines.push(`**结论**：${topic.conclusion}`);
-  lines.push('');
-  lines.push(`### 法律依据`);
-  topic.laws.forEach((l, i) => lines.push(`${i + 1}. ${l}`));
-  lines.push('');
-  lines.push(`### 操作步骤`);
-  topic.steps.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
-  lines.push('');
-  lines.push(`### 风险提示`);
-  lines.push(topic.risk);
-  if (files.length) lines.push('', `已参考您上传的材料：${files.map((f) => f.name).join('、')}。如需进一步分析，可上传合同、凭证或聊天记录。`);
-  lines.push('', `> 内容由 AI 生成，仅供参考，不构成正式法律意见；重要事项建议咨询专业律师或发起人工专家审核。`);
+  // 内置释义仅对应下列条文。不能把未检索过的判例写成已核验的裁判。
+  const civilCode = 'https://www.samr.gov.cn/zw/zfxxgk/fdzdgknr/bgt/art/2023/art_60fb3863b7364b759123a42d1df568ca.html';
+  const provision = [
+    [/民法典.{0,8}(?:第五百七十七条|577条)|什么是违约责任/, '第五百七十七条', '合同义务没有履行或履行与约定不符时，违约方可能需要继续履行、补救或赔偿损失。'],
+    [/民法典.{0,8}(?:第五百八十五条|585条)|什么是违约金|违约金是什么/, '第五百八十五条', '违约金是当事人约定在违约时支付的款项。适用时还要核对具体条款、违约情况和损失。'],
+    [/民法典.{0,8}(?:第五百零九条|509条)|什么是欠款催告|催告是什么/, '第五百零九条', '合同双方应按约履行义务。欠款催告是债权人向欠款人明确提出履行付款义务的要求。'],
+  ].find(([re]) => re.test(t));
+  if (provision) return ['**结论** ' + provision[2], '**依据** [《民法典》' + provision[1] + '](' + civilCode + ')',
+    '**适用提示** 需结合约定、履行期限和证据判断。', '**下一步建议** 对照条文核查合同与履行记录。'].join('\\n\\n');
+  const cases = /类案|判例|案例/.test(t);
+  const lines = [
+    '**结论** ' + (cases ? '当前未检索到经核实的具体裁判，以下为类案比对方向。' : '') + topic.conclusion,
+    '**依据** ' + topic.laws.join('、'),
+    '**适用提示** ' + (cases ? '应逐项比对法律关系、证据、裁判时间和争点。' : '') + topic.risk,
+    '**下一步建议** ' + topic.steps.join(''),
+  ];
+  if (files.length) lines.push('关联材料 ' + files.map(f => f.name).join('、'));
   return lines.join('\n');
 }
 

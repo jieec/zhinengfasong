@@ -54,7 +54,7 @@ export const api = {
   blob: (url, params) => http.get(url, { params, responseType: 'blob' }),
 };
 
-export async function uploadAttachment(file, intake = false) {
+export async function uploadAttachment(file, intake = false, baseline) {
   if (file.size > 20 * 1024 * 1024) throw Error(file.name + ' 超过 20MB 限制');
   const dataBase64 = await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -62,6 +62,6 @@ export async function uploadAttachment(file, intake = false) {
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
-  const result = await api.post('/files', { name: file.name, mime: file.type || '', dataBase64, intake });
+  const result = await api.post('/files', { name: file.name, mime: file.type || '', dataBase64, intake, baseline });
   return result.file;
 }

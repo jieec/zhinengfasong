@@ -1,6 +1,7 @@
 'use strict';
 const legal = require('./legal');
 const rules = require('./rules');
+const dialog = require('./dialog');
 
 const trim = v => typeof v === 'string' ? v.trim() : '';
 const real = value => !!trim(value) && !/待确认|待填写|待补充|演示|^示例|^未提供$|^无$|^未知|^某某|^legal@debtor-demo\.com$|0200 0012 0920 0000 888/i.test(value);
@@ -27,7 +28,11 @@ function extract(content) {
   const account = read(/(?:收款账户|收款账号|银行账户)\s*[:为是]?\s*([^,。;\n、]+)/);
   const contractNo = read(/合同编号\s*[:为是]?\s*([\w-]+)/);
   const values = legal.parseAmounts(text, { labelled: true });
-  return { creditor, debtor: creditor && debtor.includes(creditor) ? '' : debtor,
+  // 只记异常标记，不把原始证件号带入卡片、任务或提示词。
+  const identity = read(/(?:身份证|证件)(?:号码|号)?\s*[:为是]?\s*([A-Za-z0-9*-]+)/);
+  const idWarning = !!identity && !(/^\d{17}[\dXx]$/.test(identity) &&
+    legal.validDate(identity.slice(6,10) + '-' + identity.slice(10,12) + '-' + identity.slice(12,14)));
+  return { idWarning, creditor, debtor: creditor && debtor.includes(creditor) ? '' : debtor,
     email, phone, account, contractNo, contact, counterpartyName: contact,
     goal: read(/(?:谈判目标|沟通诉求)\s*[:为是]\s*([^,。;\n]+)/),
     bottomLine: read(/(?:协商底线|谈判底线|底线)\s*[:为是]\s*([^,。;\n]+)/),
@@ -40,7 +45,11 @@ function errors(v, kind, bound = {}) {
   const issues = {};
   const strategy = kind === 'negotiation_strategy';
   const lawyer = kind === 'lawyer_letter_create';
-  const names = ['creditor', 'debtor', 'account'];
+  const names = ['creditor', 'debtor'];
+  if (v.account && !real(v.account)) issues.account = '请核对收款账户或留空';
+  for (const k of ['address','account','creditor','debtor','contractNo']) {
+    if (/[\r\n]/.test(String(v[k] || ''))) issues[k] = '请使用单行内容';
+  }
   if (strategy) names.push('goal', 'bottomLine', 'concession');
   for (const k of names) if (!real(v[k])) issues[k] = '请填写真实信息';
   if (!emailOk(v.email)) issues.email = '请填写有效邮箱';
@@ -78,7 +87,7 @@ function errors(v, kind, bound = {}) {
     issues[balance] = 'R-005 尚欠本金应为总额减已付';
   }
   if (strategy) {
-    if (!['尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'].includes(v.attitude)) issues.attitude = '请确认对方当前态度';
+    if (!['待确认', '尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'].includes(v.attitude)) issues.attitude = '请确认对方当前态度';
     if (v.unpaid != null && amount(v.unpaid) !== amount(v.amount)) issues.amount = 'R-005 两个本金值不一致';
     if (bound.confirmedFacts) {
       for (const key of ['total', 'paid', 'amount']) {
@@ -148,8 +157,20 @@ function advice(d) {
 
 // 材料只补空值。原文已填或用户改过的字段，逐个核对差异后才可确认。
 function material({ id, name, text }) {
-  const facts = extract(text);
-  return { id, name, facts: facts.demo ? {} : Object.fromEntries(Object.entries(facts).filter(([,v]) => v !== '')) };
+  const { idWarning, ...facts } = extract(text);
+  return { id, name, idWarning, facts: facts.demo ? {} : Object.fromEntries(Object.entries(facts).filter(([,v]) => v !== '')) };
+}
+// 表单中追加材料时，继续用同一规则生成预览。执行仍按用户所属文件从数据库核对。
+function preview(file, baseline = {}) {
+  const m = material(file);
+  const d = { ...m.facts, materials: [m] };
+  for (const key of ['total','paid','unpaid']) {
+    const n = amount(baseline[key]);
+    if (Number.isFinite(n)) d[key] = n;
+  }
+  if (legal.validDate(baseline.dueDate)) d.dueDate = baseline.dueDate;
+  Object.assign(d, legal.completeAmounts(d));
+  return { ...m, provisional: dialog.provisional(d) };
 }
 function collect(content, files) {
   const facts = extract(content);
@@ -181,7 +202,12 @@ function decorate(card, facts) {
     showWhen: { name: 'debtCause', value: '其他' }, value: facts.debtCauseOther || '',
   });
   card.fields.unshift(...questions);
-  card.intake = { materials: facts.materials || [], label: '上传材料（选填）',
+  const options = card.action === 'collection_confirm'
+    ? ['仅核对本金，暂不主张附加费用', '按约定明确方向补查合同和到期凭证', '按约定不明方向先协商并留存往来记录']
+    : ['仅核实沟通意愿，暂不承诺让步', '愿意协商时询问可行安排', '拒绝沟通时先留存记录并停止施压'];
+  card.fields.push({ type: 'select', name: 'scenarioChoice', label: '性质或态度暂不明时，选择处理方向（仅供参考）',
+    value: options[0], options, conditional: true });
+  card.intake = { provisional: dialog.provisional(facts), alerts: dialog.warnings(facts), idWarning: !!facts.idWarning, materials: facts.materials || [], label: '上传材料（选填）',
     hint: '合同、欠条、对账单、付款凭证或催款记录。可识别 DOCX 和文本，其他格式请手动核对。' };
   return card;
 }
@@ -196,11 +222,21 @@ function questions(card, demo, confirmed = false) {
       '，已付 ' + money(v.paid) + '，尚欠 ' + money(negotiation ? v.amount : v.unpaid) + '，付款日期 ' + (v.dueDate || '待确认') + '。',
     '下面几个问题能帮您制定' + (negotiation ? '谈判' : '催款') + '方案。每题都可暂不提供，之后再核对事实。',
   ];
+  if (card.intake?.provisional) lines.push(card.intake.provisional);
   if (demo) lines.push('演示数据不会用于执行。');
   const issues = errors(v, card.action);
   const missing = card.fields.filter(f => issues[f.name]).map(f => f.label);
-  if (missing.length) lines.push('后续还需核对' + missing.join('、') + '。');
+  if (missing.length) lines.push('后续还需核对\n' + missing.map(item => '- ' + item).join('\n'));
   return rules.safeText(lines.join('\n\n'));
+}
+
+function scenario(kind, input, card) {
+  const unknown = name => !input[name] || [SKIP, PENDING].includes(input[name]);
+  const uncertain = kind === 'collection_confirm'
+    ? unknown('debtCause') || unknown('paymentAgreement') || input.paymentAgreement === '约定不明确'
+    : unknown('negotiationAttitude') || input.negotiationAttitude === '未接触';
+  const options = card.fields.find(f => f.conditional).options;
+  return uncertain ? (options.includes(input.scenarioChoice) ? input.scenarioChoice : options[0]) : '';
 }
 
 function restore(card, values, issues) {
@@ -216,4 +252,4 @@ function restore(card, values, issues) {
   return card;
 }
 
-module.exports = { collect, material, checkMaterials, decorate, answers, advice, negotiationAdvice, extract, questions, errors, restore, trim, real, emailOk, cents, amount };
+module.exports = { preview, scenario, collect, material, checkMaterials, decorate, answers, advice, negotiationAdvice, extract, questions, errors, restore, trim, real, emailOk, cents, amount };
