@@ -2,11 +2,11 @@
 
 2026-12-18 · 接收人 jie · 交付分支 `zyz/workflow`
 
-本轮完成了本地初始化、规则与模型网关、多 Agent 协作、催款和谈判流程、呈现顺序、失败恢复、提问体验升级、对话行为对标、9A 前端视觉升级、9A-R 字阶与配色调整和正式构建。可直接从仓库根目录启动演示。接入真实模型会产生费用。邮件、电话、签章及法院提交均在本地模拟。
+本轮完成了本地初始化、规则与模型网关、多 Agent 协作、催款和谈判流程、呈现顺序、失败恢复、提问体验升级、对话行为对标、9A 前端视觉升级、9A-R 字阶调整、9A-R2 天蓝填充与正式构建。可直接从仓库根目录启动演示。接入真实模型会产生费用。邮件、电话、签章及法院提交均在本地模拟。
 
 ## 1. 交付范围与提交
 
-历史起点为 `111220f2`，PR #1 已合入至 `8a098504`。9A 开始时本地 `main` 快进至 `origin/main` 的 `56bf9c8c`。[PR #2](https://github.com/jieec/zhinengfasong/pull/2) 尚未合并，因此在 `zyz/workflow` 无冲突合入该基线，继续使用原 PR。截至 9A-R 相对本次基线共 5 个提交，含同步主线的合并提交。
+历史起点为 `111220f2`，PR #1 已合入至 `8a098504`。9A 开始时本地 `main` 快进至 `origin/main` 的 `56bf9c8c`。[PR #2](https://github.com/jieec/zhinengfasong/pull/2) 尚未合并，因此在 `zyz/workflow` 无冲突合入该基线，继续使用原 PR。截至 9A-R2 相对本次基线共 6 个提交，含同步主线的合并提交。
 
 | 提交或引用 | 提交信息 | 主要内容 |
 | --- | --- | --- |
@@ -22,7 +22,8 @@
 | `9ed23b9d` | 对话行为对标：暂定核算、双重确认、方案分档与推进播报 | 暂定算式、异常校验、两轮文书确认、方案分档、步骤回放、人工入口和分析摘要 |
 | `49ebf6ca` | Merge remote-tracking branch 'origin/main' into zyz/workflow | 同步主线 `56bf9c8c` |
 | `f9a68621` | 前端视觉对标9A：色彩体系、首页组件与对话区饱满化 | 首页、侧栏、对话卡片、响应式细节和正式构建，无后端与依赖改动 |
-| `zyz/workflow` · 本轮分支头 | 视觉收敛9A-R：字阶放大与单主色克制化 | 统一正文与卡片字阶，减少装饰，重建静态资源并复测 |
+| `3e79c2ea` | 视觉收敛9A-R：字阶放大与单主色克制化 | 统一正文与卡片字阶，减少装饰，重建静态资源并复测 |
+| `zyz/workflow` · 本轮分支头 | 视觉对标9A-R2：天蓝填充与吾律式选中态 | 共享色彩变量、实心选中态、三张原创插画、对话与报告卡片、正式构建和验收 |
 
 可用 `git log --reverse --format="%h %s" 111220f2..zyz/workflow` 查看完整编号。
 
@@ -114,7 +115,23 @@ node server/review-workflow.js "<R-011工单ID>" approve "<审核人>" "<律所>
 
 ## 4. 验收记录
 
-### 9A-R 视觉收敛验收
+### 9A-R2 天蓝填充验收
+
+2026-12-18 再次同步主线，基线仍为 `56bf9c8c`，PR #2 开放。此次前端源码变更为两份 CSS 和三张原创 SVG。没有改动页面结构、组件、业务脚本、规则、网关、依赖与接口。横幅礼盒、合同放大镜和催款信封由 Vite 内联至样式文件。
+
+| Edge 实测 | 1920 × 1080 | 390 × 844 |
+| --- | --- | --- |
+| 首页主标题 / 轮播标题 | 32 / 26px | 28 / 24px |
+| 功能卡标题 / 示例正文 | 18 / 16px | 17 / 15px |
+| 对话正文 / 卡片说明 | 16 / 15px | 15 / 15px |
+| 方案标题 / 页脚 | 17 / 13px | 17 / 13px |
+
+- 选中分类、顶部模式、表单单选、推荐徽章及输入框聚焦描边均实测为 `#0EB8C6`。未选分类为白底灰边，三档方案均为白卡。用户气泡浅青填充，助手正文白底，分析摘要浅灰底。桌面和模拟移动端均未发现横向溢出。另测了 1366、1024、768、320px 首页宽度。
+- 主色与白字的纯色对比度约为 2.42∶1，保留指定色值并加粗选中文字。报告数字优先使用本机粗体，找不到对应字体时回退系统字体，金额和日期字符串保持原样。指南副标题末尾的“权益”由 CSS 设为橙色，若调整文案需同步复核点缀位置。
+- 北京时间 13:37 非峰值执行真实 DeepSeek 网关测试。催款 17 步与谈判 7 步的卡片、动作顺序逐行比对 9A-R 一致。两链均保持 120,000.00 元 − 20,000.00 元 = 100,000.00 元。使用内存库和虚构数据，所有业务动作模拟。两链 4 次请求、三档独立连通 3 次请求均 HTTP 200，三档无回退。离线 401 回退断言通过。
+- 使用临时 LF 输入副本与原 Vite 配置构建至仓库 `public/`。独立内存构建的 23 个文件与磁盘逐字节一致，3 个品牌资源与源文件一致。后端 `/chat` 及全部静态资源共 26 个响应均返回 HTTP 200，逐字节一致。
+
+### 历史记录 · 9A-R 视觉收敛验收（3e79c2ea）
 
 本次同步 `origin/main` 后基线仍为 `56bf9c8c`。仅修改 `web/src/styles/main.css` 与 `web/src/styles/workspace.css` 两份源样式，并重建 `public/`。没有改动组件模板、脚本、原始插画、后端或依赖。
 
@@ -279,12 +296,12 @@ node --env-file=.env server/test-workflow.js --live
 上一轮使用现有工作流测试的 HTTP 工具，在内存中追加失败分支断言。常规 `--live` 运行正向链，离线脚本另覆盖失败和重放。R-012 缺标识样例为单独的测试输入。
 
 ```text
-Vite 6.4.6                  240 modules transformed, built in 7.93s
+Vite 6.4.6                  240 modules transformed, built in 1.52s
 public/index.html           0.77 kB (gzip 0.58 kB)
-index-58pol1bo.js           473.23 kB (gzip 177.99 kB)
-ChatView-DYb6_5Ez.js        32.68 kB (gzip 12.04 kB)
-index-D0CiS4xm.css          31.85 kB (gzip 6.79 kB)
-ChatView-D7OSe77r.css       20.40 kB (gzip 5.08 kB)
+index-CvrOtPjD.js           473.23 kB (gzip 177.99 kB)
+ChatView-BxAzvA15.js        32.68 kB (gzip 12.04 kB)
+index-Ruu_4EGf.css          33.23 kB (gzip 6.66 kB)
+ChatView-CG38GUwW.css       28.82 kB (gzip 7.01 kB)
 test-llm.js real            PASS small / main / reasoning
 test-workflow.js --live     PASS collection / negotiation
 ```
@@ -315,7 +332,7 @@ PASS 模型质检仅收到合规草稿，修订改错金额仍拦截
 PASS 咨询以规则模板为基准，不用模型输出自证
 19/19 PASS
 GET /chat 200 智数-AI律师 | 真实任务一站交付
-PASS /chat = public/index.html; 22 assets + 3 brand all HTTP 200 and byte identical; entry index-58pol1bo.js
+PASS /chat = public/index.html; 22 assets + 3 brand all HTTP 200 and byte identical; entry index-CvrOtPjD.js
 server stopped
 web node --check: 8 PASS
 PASS 隔离、并行检索、低置信与未知回退、规划、修订采纳、分档日志
