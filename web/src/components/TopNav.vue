@@ -36,16 +36,16 @@ async function logout() {
   <header class="topbar">
     <div class="left">
       <button v-if="collapseVisible" class="icon-btn" title="展开/收起侧栏" @click="chat.sidebarOpen = !chat.sidebarOpen">
-        <Icon name="collapse" :size="18" />
+        <Icon name="collapse" :size="21" />
       </button>
-      <div class="mode-switch">
+      <div class="mode-switch" aria-label="服务方式">
         <button :class="{ on: !isConsult }" @click="goChatMode"><Icon name="sparkle" :size="15" /> 智数AI律师</button>
         <button :class="{ on: isConsult }" @click="goConsult"><Icon name="scale" :size="15" /> 咨询真人律师</button>
       </div>
     </div>
     <div class="right">
       <router-link v-if="isConsult" to="/consult-lawyer/history" class="top-btn outline"><Icon name="clock" :size="14" /> 我的咨询</router-link>
-      <router-link to="/lawyer" class="top-link">律师招募</router-link>
+      <router-link to="/lawyer" class="top-link"><Icon name="briefcase" :size="16" />律师招募</router-link>
       <template v-if="user.user">
         <div style="position: relative">
           <button class="user-chip" @click="onUserClick">

@@ -34,7 +34,8 @@ async function remove(id) {
 </script>
 
 <template>
-  <aside class="sidebar" :class="{ collapsed: !chat.sidebarOpen }">
+  <button v-if="chat.sidebarOpen" class="sidebar-backdrop" aria-label="关闭历史" @click="chat.sidebarOpen = false"></button>
+  <aside class="sidebar" :inert="!chat.sidebarOpen" :class="{ collapsed: !chat.sidebarOpen }">
     <div class="side-head">
       <router-link to="/chat" class="side-logo">
         <img src="/brand/favicon.svg" alt="智数" /> 智数
@@ -46,6 +47,7 @@ async function remove(id) {
       <button class="new-chat-btn" @click="newChat"><Icon name="plus" :size="12" /> 新建对话</button>
     </div>
     <div class="side-search">
+      <Icon name="search" :size="17" />
       <input v-model="chat.search" placeholder="搜索历史会话" @input="chat.loadConversations()" />
     </div>
     <div class="conv-list">
@@ -60,7 +62,7 @@ async function remove(id) {
           </span>
         </div>
       </template>
-      <div v-else class="side-empty">暂无历史记录<br />点击“新建对话”开始</div>
+      <div v-else class="side-empty"><span><Icon name="message" :size="30" /></span><strong>{{ chat.search ? '没有找到相关对话' : '还没有历史记录' }}</strong>{{ chat.search ? '换个关键词试试' : '新建对话后，可以在这里继续交流' }}</div>
     </div>
     <div class="side-foot">
       <router-link to="/knowledge"><Icon name="book" :size="15" /> 知识库</router-link>

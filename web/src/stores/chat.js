@@ -91,7 +91,6 @@ export const useChatStore = defineStore('chat', {
             const ev = parseSseBlock(block);
             if (!ev) continue;
             if (ev.event === 'delta') assistantMsg.content += ev.data.text || '';
-            else if (ev.event === 'thinking') { assistantMsg.meta.thinking = ev.data.text || ''; }
             else if (ev.event === 'trace') { assistantMsg.meta.trace = ev.data.trace || []; }
             else if (ev.event === 'card') {
               const card = ev.data.card;
@@ -134,7 +133,6 @@ export const useChatStore = defineStore('chat', {
         if (!assistant.content && r.assistant_message && r.assistant_message.content) assistant.content = r.assistant_message.content;
         if (!assistant.meta.cards.length && r.assistant_message && r.assistant_message.meta && r.assistant_message.meta.cards) assistant.meta.cards = r.assistant_message.meta.cards;
         if ((!assistant.meta.trace || !assistant.meta.trace.length) && r.assistant_message && r.assistant_message.meta && r.assistant_message.meta.trace) assistant.meta.trace = r.assistant_message.meta.trace;
-        if (!assistant.meta.thinking && r.assistant_message && r.assistant_message.meta && r.assistant_message.meta.thinking) assistant.meta.thinking = r.assistant_message.meta.thinking;
       } catch (e) {
         assistant.streaming = false;
         assistant.content = assistant.content || ('抱歉，处理失败：' + e.message);

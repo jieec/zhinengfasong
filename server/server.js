@@ -86,7 +86,7 @@ function ensureConversation(userId, convId, titleSeed) {
 }
 function convMessages(convId) {
   return db.prepare('SELECT * FROM messages WHERE conv_id = ? ORDER BY created_at ASC, rowid ASC').all(convId).map((m) => ({
-    id: m.id, role: m.role, content: m.content, meta: parseJson(m.meta, {}), createdAt: m.created_at,
+    id: m.id, role: m.role, content: m.content, meta: { ...parseJson(m.meta, {}), thinking: '' }, createdAt: m.created_at,
   }));
 }
 function createTask(userId, convId, type, title, data = {}) {
@@ -148,8 +148,9 @@ function callTranscriptDoc(call, facts = {}) {
 
 /* ---------------- intent responders ---------------- */
 const intake = require('./intake');
+const dialog = require('./dialog');
 function buildCollectionResponse(user, conv, content, files, options = {}) {
-  const facts = intake.extract([content, ...files.map(f => f.text || '')].join('\n'));
+  const facts = intake.collect(content, files);
   const origin = value => facts.demo ? 'demo' : value ? 'extracted' : 'pending';
   const taskId = createTask(user.id, conv.id, 'collection', '智能催款 · ' + (facts.debtor || '待确认'), {
     ...facts, deepThink: options.deepThink, confirmedFacts: false, files: files.map(f => f.name),
@@ -169,15 +170,16 @@ function collectionForm(conv, taskId, facts) {
     { name: 'paid', label: '已付金额（元）', type: 'number', required: true },
     { name: 'unpaid', label: '尚欠本金（元，留空自动核算）', type: 'number' },
     { name: 'dueDate', label: '约定付款日期', type: 'date' },
-    { name: 'account', label: '收款账户', type: 'text', required: true },
+    { name: 'address', label: '收件地址（可留空）', type: 'text' },
+    { name: 'account', label: '收款账户（可留空）', type: 'text' },
     { name: 'email', label: '对方接收邮箱', type: 'text', required: true },
     { name: 'contact', label: '对方联系人姓名', type: 'text', required: true },
     { name: 'phone', label: '对方联系电话', type: 'text', required: true },
     { name: 'contractNo', label: '合同编号（如有）', type: 'text' },
   ];
   for (const field of fields) field.value = facts[field.name] ?? '';
-  return formCard('', '确认欠款信息', '已填信息可直接核对，付款日期不明可留空。', fields,
-    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id });
+  return intake.decorate(formCard('', '了解这笔欠款', '可跳过业务问题，下一步核对欠款信息。', fields,
+    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id }), facts);
 }
 
 function buildContractResponse(user, conv, content, files, options) {
@@ -234,11 +236,12 @@ function buildLawyerLetterForm(user, conv, content) {
       [
         { name: 'creditor', label: '委托方（我方）', type: 'text', value: '', required: true },
         { name: 'debtor', label: '收函方（对方全称）', type: 'text', value: debtor || '', placeholder: '如：北京某某商贸有限公司', required: true },
-        { name: 'amount', label: '涉及金额（元）', type: 'number', value: a.unpaid || a.total || 0, required: true },
+        { name: 'amount', label: '涉及金额（元）', type: 'number', value: a.unpaid || a.total || '', required: true },
         { name: 'dueDate', label: '付款/履行期限', type: 'date', value: '', required: false },
         { name: 'email', label: '收件邮箱', type: 'text', required: true },
-        { name: 'account', label: '收款账户', type: 'text', required: true },
-      ], '生成律师函', 'lawyer_letter_create', { convId: conv.id }),
+        { name: 'address', label: '收件地址（可留空）', type: 'text' },
+    { name: 'account', label: '收款账户（可留空）', type: 'text' },
+      ], '核对律师函基本信息', 'lawyer_letter_create', { convId: conv.id }),
   ];
   return { intent: 'lawyer_letter', text: '我可以为您起草律师函。请确认下方信息，生成后支持在线预览、Word 下载，并可在合作律所审核后模拟电子签章与送达。', cards };
 }
@@ -263,16 +266,16 @@ function buildFilingForm(user, conv, content, preset = {}) {
   return { intent: 'filing', manualReview: rules.needsReview(preset.amount || a.unpaid || a.total), text: '已进入 AI 全流程线上立案。请核对案件信息，我将生成民事起诉状、证据目录，完成材料预审校验，并模拟人民法院在线服务提交过程。', cards };
 }
 
-function buildNegotiationForm(user, conv, content, preset = {}) {
-  preset = { ...intake.extract(content), ...preset };
+function buildNegotiationForm(user, conv, content, preset = {}, files = []) {
+  preset = { ...intake.collect(content, files), ...preset };
   const amount = preset.amount;
-  const desc = '请核对预填内容及协商条件。付款日期不明可留空。';
+  const desc = '以下选择仅供制定方案参考，具体参数请在下一步核对并确认。';
   const cards = [
     formCard('form_negotiation', '电话谈判 · 沟通前信息收集', desc,
       [
         { name: 'creditor', label: '债权人', type: 'text', value: preset.creditor || '', required: true },
         { name: 'debtor', label: '债务人', type: 'text', value: preset.debtor || '', required: true },
-        { name: 'account', label: '收款账户', type: 'text', value: preset.account || '', required: true },
+        { name: 'account', label: '收款账户（可留空）', type: 'text', value: preset.account || '' },
         { name: 'email', label: '收件邮箱', type: 'text', value: preset.email || '', required: true },
         { name: 'total', label: '总额（元）', type: 'number', value: preset.total ?? '', required: true },
         { name: 'paid', label: '已付（元）', type: 'number', value: preset.paid ?? '', required: true },
@@ -280,17 +283,18 @@ function buildNegotiationForm(user, conv, content, preset = {}) {
         { name: 'counterpartyName', label: '对方联系人姓名', type: 'text', value: preset.counterpartyName || '', placeholder: '如：李强（不能填写“对方负责人”）', required: true },
         { name: 'counterpartyTitle', label: '对方职务', type: 'text', value: preset.counterpartyTitle || '', required: false },
         { name: 'phone', label: '对方联系电话', type: 'text', value: preset.phone || '', placeholder: '11 位手机号或带区号座机', required: true },
-        { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '货款催收', options: ['货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
+        { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '欠款协商', options: ['欠款协商', '货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
         { name: 'amount', label: '尚欠本金（元）', type: 'number', value: amount, required: true },
-        { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '尚未沟通', options: ['尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
-        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '取得明确还款承诺并书面确认', required: true },
-        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '须书面确认首期及余款安排', required: true },
-        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '可协商分期，具体条件另行书面确认', required: true },
+        { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '', options: ['', '待确认', '尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
+        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '', required: true },
+        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '', required: true },
+        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '', required: true },
       ], '确认事实并生成《谈判大纲》', 'negotiation_strategy', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
+  intake.decorate(cards[0], preset);
   return {
     intent: 'negotiation', manualReview: rules.needsReview(amount),
-    text: intake.questions(cards[0], preset.demo),
+    text: intake.questions(cards[0], preset.demo, preset.confirmedFacts),
     cards,
   };
 }
@@ -311,14 +315,21 @@ function buildLaborForm(user, conv, content) {
 }
 
 async function buildConsultResponse(user, conv, content, files, options, intentLabel = 'consult') {
-  const text = legal.consultAnswer(content, files);
+  const { human, missing } = dialog.consultation(content);
+  if (human) return { intent: 'consult', requestHuman: true, intakeOnly: true, cards: [],
+    text: '可以申请由真人律师接手，预计通过站内消息联系。是否登记待分配工单？' };
+  if (missing.length) return { intent: 'consult', intakeOnly: true,
+    text: '为判断具体情形，请先核对以下缺项。暂不清楚的可留空。',
+    cards: [formCard('', '补充案情', '仅补充影响判断的信息。', missing.map(([name,label]) => ({ name, label, type: 'text' })),
+      '查看初步分析', 'consult_clarify', { convId: conv.id, question: rules.mask(content).slice(0,1200) })] };
+  const text = rules.safeText(legal.consultAnswer(content, files));
   const cards = [
     actionsCard('需要更稳妥的结论？', [
       { label: '发起人工专家审核', action: 'expert_review', question: content.slice(0, 300) },
       { label: '预约律师电话咨询', action: 'goto_consult' },
     ]),
   ];
-  return { intent: intentLabel, text, cards };
+  return { intent: intentLabel, directAnswer: true, text, cards };
 }
 
 /* ---------------- action handlers ---------------- */
@@ -384,7 +395,8 @@ async function handleAction(kind, user, body, { review, manualReview, context })
         { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${rules.mask(clause).slice(0, 1500)}\n\n问题：${rules.mask(question).slice(0, 600) || '该条款有什么风险，应如何修改？'}` },
       ], { tier: 'main', deepThink: body.options?.deepThink ?? body.deepThink, maxTokens: 3072 });
       if (llm) text = review(llm, answer, clause);
-      logLlmCall(user.id, 'contract_qa', (body.options?.deepThink ?? body.deepThink) === true ? 'reasoning' : 'main', Date.now() - t0, !!llm, !llm);
+      context.modelCall = { tier: (body.options?.deepThink ?? body.deepThink) === true ? 'reasoning' : 'main', ms: Date.now() - t0, via: llm ? 'llm' : 'rule' };
+      logLlmCall(user.id, 'contract_qa', context.modelCall.tier, context.modelCall.ms, !!llm, !llm);
     }
     const doc = draftDoc({ taskId: body.taskId || null, convId: conv ? conv.id : null, docType: '条款问答', title: '合同条款问答记录', content: `**选中条款**：${clause}\n\n**问题**：${question || '该条款有什么风险，应如何修改？'}\n\n---\n\n${text}` });
     const cards = [
@@ -412,11 +424,25 @@ async function handleAction(kind, user, body, { review, manualReview, context })
     return push(summary, cards, { taskId });
   }
 
+  if (kind === 'consult_clarify') {
+    const question = [body.question, body.relation, body.when, body.proof].map(intake.trim).join(' ');
+    const base = legal.consultAnswer(question);
+    return push(review(rules.safeText(base), base, question), []);
+  }
   if (kind === 'expert_review') {
-    const id = uid('exp_');
-    db.prepare('INSERT INTO expert_reviews (id, user_id, question, status, created_at) VALUES (?,?,?,?,?)').run(id, user.id, body.question || '', 'pending', now());
-    const msg = conv ? addMessage(conv.id, 'assistant', '已为您创建人工专家审核工单。我们将在 1 个工作日内安排 5 年以上法务/法律专家完成复核，并通过站内信/短信通知您查看审核意见。', { cards: [noteCard(`工单编号：${id}；当前状态：待分配专家；SLA：1 个工作日。`)] }) : null;
-    return { message: msg, reviewId: id };
+    if (!conv) return { error: '请从当前会话发起申请' };
+    const task = body.taskId && db.prepare('SELECT * FROM tasks WHERE id=? AND user_id=? AND conv_id=?').get(body.taskId, user.id, conv.id);
+    if (body.taskId && !task) return { error: '请核对当前任务' };
+    const data = task ? JSON.parse(task.data) : {};
+    const question = (task?.id || conv.id) + ' · 转真人律师 · ' + rules.mask(String(body.question || '主动申请').slice(0,300));
+    let id = data.reviewId && db.prepare("SELECT id FROM expert_reviews WHERE id=? AND user_id=? AND status='pending'").get(data.reviewId,user.id)?.id;
+    id ||= db.prepare("SELECT id FROM expert_reviews WHERE user_id=? AND question=? AND status='pending'").get(user.id, question)?.id;
+    if (!id) {
+      id = uid('exp_');
+      db.prepare('INSERT INTO expert_reviews (id, user_id, question, status, created_at) VALUES (?,?,?,?,?)').run(id, user.id, question, 'pending', now());
+    }
+    return { ...push('已登记待分配工单。分配后由人工接手，预计通过站内消息联系。当前仅模拟登记，尚未接单或联系。', [
+      noteCard('工单编号 ' + id + ' · 待分配')]), reviewId: id };
   }
 
   return { error: '未知动作：' + kind };
@@ -475,7 +501,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { token, user: publicUser(user) });
       }
       if (pathname === '/api/plans' && method === 'GET') {
-        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ ...p, features: parseJson(p.features, []) }));
+        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ ...p, features: parseJson(p.features, []).filter(item => !/责任险|保险/.test(item)) }));
         return json(res, 200, { plans: rows });
       }
       if (pathname === '/api/lawyers' && method === 'GET') {
