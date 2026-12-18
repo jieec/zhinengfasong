@@ -1,12 +1,12 @@
 # zyz 工作流交付说明
 
-2026-12-17 · 接收人 jie · 交付分支 `zyz/workflow`
+2026-12-18 · 接收人 jie · 交付分支 `zyz/workflow`
 
-本轮完成了本地初始化、规则与模型网关、多 Agent 协作、催款和谈判流程、呈现顺序、失败恢复、提问体验升级、对话行为对标、9A 前端视觉升级和正式构建。可直接从仓库根目录启动演示。接入真实模型会产生费用。邮件、电话、签章及法院提交均在本地模拟。
+本轮完成了本地初始化、规则与模型网关、多 Agent 协作、催款和谈判流程、呈现顺序、失败恢复、提问体验升级、对话行为对标、9A 前端视觉升级、9A-R 字阶与配色调整和正式构建。可直接从仓库根目录启动演示。接入真实模型会产生费用。邮件、电话、签章及法院提交均在本地模拟。
 
 ## 1. 交付范围与提交
 
-历史起点为 `111220f2`，PR #1 已合入至 `8a098504`。9A 开始时本地 `main` 快进至 `origin/main` 的 `56bf9c8c`。[PR #2](https://github.com/jieec/zhinengfasong/pull/2) 尚未合并，因此在 `zyz/workflow` 无冲突合入该基线，继续使用原 PR。相对本次基线共 4 个提交，含同步主线的合并提交。
+历史起点为 `111220f2`，PR #1 已合入至 `8a098504`。9A 开始时本地 `main` 快进至 `origin/main` 的 `56bf9c8c`。[PR #2](https://github.com/jieec/zhinengfasong/pull/2) 尚未合并，因此在 `zyz/workflow` 无冲突合入该基线，继续使用原 PR。截至 9A-R 相对本次基线共 5 个提交，含同步主线的合并提交。
 
 | 提交或引用 | 提交信息 | 主要内容 |
 | --- | --- | --- |
@@ -21,7 +21,8 @@
 | `a42aec05` | 提问体验升级：共情开场、业务问题组与材料入口 | 双入口提问与事实复述、材料冲突确认、建议联动、回归及构建 |
 | `9ed23b9d` | 对话行为对标：暂定核算、双重确认、方案分档与推进播报 | 暂定算式、异常校验、两轮文书确认、方案分档、步骤回放、人工入口和分析摘要 |
 | `49ebf6ca` | Merge remote-tracking branch 'origin/main' into zyz/workflow | 同步主线 `56bf9c8c` |
-| `zyz/workflow` · 本轮分支头 | 前端视觉对标9A：色彩体系、首页组件与对话区饱满化 | 首页、侧栏、对话卡片、响应式细节和正式构建，无后端与依赖改动 |
+| `f9a68621` | 前端视觉对标9A：色彩体系、首页组件与对话区饱满化 | 首页、侧栏、对话卡片、响应式细节和正式构建，无后端与依赖改动 |
+| `zyz/workflow` · 本轮分支头 | 视觉收敛9A-R：字阶放大与单主色克制化 | 统一正文与卡片字阶，减少装饰，重建静态资源并复测 |
 
 可用 `git log --reverse --format="%h %s" 111220f2..zyz/workflow` 查看完整编号。
 
@@ -113,7 +114,24 @@ node server/review-workflow.js "<R-011工单ID>" approve "<审核人>" "<律所>
 
 ## 4. 验收记录
 
-### 9A 前端视觉验收
+### 9A-R 视觉收敛验收
+
+本次同步 `origin/main` 后基线仍为 `56bf9c8c`。仅修改 `web/src/styles/main.css` 与 `web/src/styles/workspace.css` 两份源样式，并重建 `public/`。没有改动组件模板、脚本、原始插画、后端或依赖。
+
+| Edge 实测 | 1920 × 1080 | 390 × 844 |
+| --- | --- | --- |
+| 主标题 / 副标题 | 32 / 20px | 28 / 18px |
+| 功能卡标题 / 示例正文 | 18 / 16px | 17 / 15px |
+| 对话正文 / 表单说明 | 16 / 15px | 15 / 15px |
+| 方案标题 / 页脚 | 17 / 13px | 17 / 13px |
+
+- 主色为 `#087565`。分类默认浅灰底深灰字，选中时用浅青绿底。三档方案均为白底，推荐档增加青绿边框与浅色徽章。轮播和图标去除多色装饰，桌面插画宽度从内容区的 32% 收至 22%。对话行高 1.7。
+- 使用桌面 Edge 和模拟移动视口检查首页、对话、方案、表单、播报及文书。1920 和 390 宽度未发现横向溢出，390 宽度的两排分类均可在首屏看到。另检查首页 1366、1024、768、320 宽度。
+- 北京时间 2026-12-17 23:55 至 23:56 直接运行真实网关测试。催款 17 步和谈判 7 步共 4 次模型请求，均 HTTP 200。两链卡片与动作序列逐行比对 9A 一致，合同总额 120,000.00 元 − 已付 20,000.00 元 = 尚欠 100,000.00 元。内存数据库与虚构数据，所有业务动作模拟。
+- 独立连通测试首次 small 返回 HTTP 200，内容未满足脚本要求的 JSON 断言。原样复测一次，small、main、reasoning 均通过。无 Key 模式的本地 401 回退断言通过。
+- Windows 自动换行转换导致首次构建的 HTML 含重复回车，最终使用临时 LF 副本和原 Vite 配置重新构建。独立内存构建与磁盘中的 HTML 和 22 个资源逐字节一致，3 个品牌资源与源文件一致。后端提供的上述 26 个文件均 HTTP 200，内容与磁盘一致。
+
+### 历史记录 · 9A 前端视觉验收（f9a68621）
 
 首页和对话区采用青绿色变量、薄荷渐变与原创 SVG 插画，历史栏默认收起，展开宽 320px。轮播支持自动播放、暂停和手动切换。新手指南指向现有成长中心 `/growth`。分类、表单提交和发送复用原入口。五类卡片的协议、顺序及操作参数保持不变。方案徽章读取服务端推荐语，界面不重新判定推荐档位。模拟转写没有音频源，播放器显示禁用状态，用户仍可预览和下载转写。
 
@@ -261,12 +279,12 @@ node --env-file=.env server/test-workflow.js --live
 上一轮使用现有工作流测试的 HTTP 工具，在内存中追加失败分支断言。常规 `--live` 运行正向链，离线脚本另覆盖失败和重放。R-012 缺标识样例为单独的测试输入。
 
 ```text
-Vite 6.4.6                  240 modules transformed, built in 1.39s
+Vite 6.4.6                  240 modules transformed, built in 7.93s
 public/index.html           0.77 kB (gzip 0.58 kB)
-index-KOUG8g4s.js           473.23 kB (gzip 178.00 kB)
-ChatView-Jkd7MACq.js        32.68 kB (gzip 12.04 kB)
-index-CLVzqvzk.css          30.68 kB (gzip 6.86 kB)
-ChatView-DkfLSg5H.css       22.64 kB (gzip 6.15 kB)
+index-58pol1bo.js           473.23 kB (gzip 177.99 kB)
+ChatView-DYb6_5Ez.js        32.68 kB (gzip 12.04 kB)
+index-D0CiS4xm.css          31.85 kB (gzip 6.79 kB)
+ChatView-D7OSe77r.css       20.40 kB (gzip 5.08 kB)
 test-llm.js real            PASS small / main / reasoning
 test-workflow.js --live     PASS collection / negotiation
 ```
@@ -297,7 +315,7 @@ PASS 模型质检仅收到合规草稿，修订改错金额仍拦截
 PASS 咨询以规则模板为基准，不用模型输出自证
 19/19 PASS
 GET /chat 200 智数-AI律师 | 真实任务一站交付
-PASS /chat = public/index.html; 22 assets + 3 brand all HTTP 200 and byte identical; entry index-KOUG8g4s.js
+PASS /chat = public/index.html; 22 assets + 3 brand all HTTP 200 and byte identical; entry index-58pol1bo.js
 server stopped
 web node --check: 8 PASS
 PASS 隔离、并行检索、低置信与未知回退、规划、修订采纳、分档日志
