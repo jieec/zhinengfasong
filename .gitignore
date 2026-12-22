@@ -4,5 +4,6 @@ data/*.db-shm
 data/*.db-wal
 data/uploads/
 .env
+.env.local
 *.log
 web/dist/

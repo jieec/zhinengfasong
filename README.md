@@ -5,7 +5,7 @@
 
 ## 启动
 
-通过环境变量或本地 `.env` 配置模型。未配置有效 Key 时自动使用规则引擎。
+仓库根目录的 `.env` 提供默认配置。未配置有效 Key 时自动使用规则引擎。
 
 ```bash
 # 1) 后端（默认 8787）
@@ -38,7 +38,7 @@ node server/test-llm.js
 node server/server.js
 ```
 
-如使用本地 `.env`，在仓库根目录的该文件中设置 `LLM_API_KEY`，再用 `node --env-file=.env server/server.js` 启动。测试同样可使用 `--env-file=.env`。团队共用后端时，可在部署环境统一设置密钥，无需提交到仓库。
+根目录的 `.env` 已纳入版本控制，请保持其中的密钥为空。已有私有 `.env` 的成员请在拉取前将其移至未跟踪的 `.env.local`，避免被覆盖。使用 `node --env-file=.env.local server/server.js` 加载本地凭据，团队共用后端时也可在部署环境统一设置 `LLM_API_KEY`。
 
 | 档位 | 默认模型 | 使用方式 |
 |---|---|---|
