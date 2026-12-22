@@ -5,7 +5,7 @@
 
 ## 启动
 
-模型配置见 `.env.example`，通过环境变量设置后启动，未配置有效 Key 时自动使用规则引擎。
+通过环境变量或本地 `.env` 配置模型。未配置有效 Key 时自动使用规则引擎。
 
 ```bash
 # 1) 后端（默认 8787）
@@ -38,7 +38,7 @@ node server/test-llm.js
 node server/server.js
 ```
 
-如使用本地 `.env`，请按 `.env.example` 配置并用 `node --env-file=.env server/server.js` 启动。测试同样可使用 `--env-file=.env`。不要提交密钥。
+如使用本地 `.env`，在仓库根目录的该文件中设置 `LLM_API_KEY`，再用 `node --env-file=.env server/server.js` 启动。测试同样可使用 `--env-file=.env`。团队共用后端时，可在部署环境统一设置密钥，无需提交到仓库。
 
 | 档位 | 默认模型 | 使用方式 |
 |---|---|---|
