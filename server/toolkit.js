@@ -92,16 +92,32 @@ function injuryCalc({ salary, disabilityLevel, city }) {
 function contractExtract(text) {
   const t = String(text || '');
   const pick = (re) => (t.match(re) || [])[1] || '';
+  // 先按条款分段，再去掉字段名，空条款不能把下一项当成内容。
+  const clauses = t.split(/[\r\n。；;]/);
+  function clause(label) {
+    for (const part of clauses) {
+      const match = part.match(label);
+      if (!match) continue;
+      const value = part.slice(match.index + match[0].length).replace(/^\s*[：:]?\s*/, '').trim();
+      if (value) return value;
+    }
+    return '';
+  }
   return {
     partyA: pick(/甲\s*方[：:]\s*([^\n，。；]{2,40})/),
     partyB: pick(/乙\s*方[：:]\s*([^\n，。；]{2,40})/),
     amount: legal.parseAmounts(t).total || '',
     term: pick(/(?:合同期限|有效期|履行期限)[：:为]?\s*([^\n。]{2,40})/),
-    payment: pick(/(?:付款|支付)[^\n。]{0,40}/),
-    penalty: pick(/违约金[^\n。]{0,40}/),
-    jurisdiction: pick(/(?:管辖|争议解决|仲裁)[^\n。]{0,40}/),
+    payment: clause(/(?:付款|支付)(?:方式|条件|期限|安排)?/),
+    penalty: clause(/违约金(?:标准)?/),
+    jurisdiction: clause(/管辖法院|管辖|争议解决方式|争议解决|仲裁/),
     effective: pick(/(?:生效|签订日期|签署日期)[：:为]?\s*([^\n。]{2,30})/),
   };
+}
+
+function draftAmount(amount) {
+  if (!['string', 'number'].includes(typeof amount) || !String(amount).trim() || num(amount, -1) < 0) return '待填写';
+  return '人民币 ' + money(Number(amount)) + ' 元';
 }
 
 function contractDraft({ type, partyA, partyB, subject, amount, term }) {
@@ -115,7 +131,7 @@ function contractDraft({ type, partyA, partyB, subject, amount, term }) {
     `　　根据《中华人民共和国民法典》及相关规定，甲乙双方本着平等自愿、诚实信用原则，就${subject || '相关交易'}事宜达成如下协议：`,
     ``,
     `　　一、标的：${subject || '待填写'}。`,
-    `　　二、价款：人民币 ${money(amount || 0)} 元。付款节点应与验收、开票条件对应，避免“尽快支付”等模糊表述。`,
+    `　　二、价款：${draftAmount(amount)}。付款节点应与验收、开票条件对应，避免“尽快支付”等模糊表述。`,
     `　　三、履行期限：${term || '待填写'}。`,
     `　　四、验收：乙方交付后，甲方应在约定期限内验收；逾期未提出书面异议的，视为验收合格。`,
     `　　五、违约责任：任何一方违约，应赔偿对方因此遭受的直接损失；违约金约定应与可能损失大体相当。`,
@@ -240,7 +256,7 @@ function genPreservation({ applicant, respondent, court, amount, facts }) {
     `被申请人：${respondent || '待填写'}`,
     ``,
     `请求事项：`,
-    `　　请求依法冻结被申请人银行存款人民币 ${money(amount || 0)} 元，或查封、扣押相应价值财产。`,
+    `　　请求依法冻结被申请人银行存款${draftAmount(amount)}，或查封、扣押相应价值财产。`,
     ``,
     `事实与理由：`,
     `　　${facts || '被申请人未按约履行付款义务，且有转移财产风险。'} 为防止判决难以执行，依据《中华人民共和国民事诉讼法》关于财产保全的规定，特申请保全。`,
@@ -260,7 +276,7 @@ function genEnforcement({ applicant, respondent, court, caseNo, amount }) {
     `被执行人：${respondent || '待填写'}`,
     ``,
     `请求事项：`,
-    `　　请求强制执行${caseNo || '生效法律文书'}，责令被执行人支付人民币 ${money(amount || 0)} 元及迟延履行期间的债务利息。`,
+    `　　请求强制执行${caseNo || '生效法律文书'}，责令被执行人支付${draftAmount(amount)}及迟延履行期间的债务利息。`,
     ``,
     `此致`,
     `${court || '有管辖权的人民法院'}`,
@@ -312,7 +328,7 @@ function genLoanIou({ lender, borrower, amount, dueDate }) {
   return [
     `## 借条`,
     ``,
-    `　　今借到 ${lender || '出借人'} 人民币 ${money(amount || 0)} 元，借款期限至 ${dueDate || '待填写'}。到期一次性还清。如逾期，按约定承担违约责任。`,
+    `　　今借到 ${lender || '出借人'} ${draftAmount(amount)}，借款期限至 ${dueDate || '待填写'}。到期一次性还清。如逾期，按约定承担违约责任。`,
     ``,
     `借款人：${borrower || '借款人'}`,
     `日期：`,

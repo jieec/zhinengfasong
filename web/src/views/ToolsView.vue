@@ -1,5 +1,5 @@
 <script setup>
-import { reactive, ref } from 'vue';
+import { reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import PageLayout from '../components/PageLayout.vue';
 import { useUiStore } from '../stores/ui';
@@ -14,12 +14,21 @@ const router = useRouter();
 const tabs = { interest: '逾期利息', court: '诉讼费', preservation: '保全费', labor: '劳动补偿', injury: '工伤补助' };
 const kind = ref('interest');
 const values = reactive({
-  principal: 100000, days: 30, rate: '', penaltyRate: '', amount: 25000,
+  principal: 100000, days: 30, rate: '', penaltyRate: '', amount: '',
   salary: 15000, years: 3, mode: 'N', city: '全国', unusedLeaveDays: 0,
   overtimeHours: 0, overtimeType: '工作日', disabilityLevel: 10
 });
 const result = ref('');
-const contract = reactive({ type: '买卖合同', partyA: '', partyB: '', subject: '', amount: 0, term: '' });
+let calculation = 0;
+// 切换工具或修改输入后，旧请求即使稍后返回也不能回填。
+watch([kind, values], () => {
+  calculation++;
+  result.value = '';
+}, { flush: 'sync' });
+
+const pendingDoc = ref(null);
+const docAmount = ref('');
+const contract = reactive({ type: '买卖合同', partyA: '', partyB: '', subject: '', amount: '', term: '' });
 const contractFields = { type: '合同类型', partyA: '甲方', partyB: '乙方', subject: '标的', amount: '金额', term: '期限' };
 const text = ref('');
 const extracted = ref(false);
@@ -38,9 +47,18 @@ const docs = [
 
 async function calculate() {
   if (!user.user && !await user.requireLogin()) return;
+  const id = ++calculation;
+  result.value = '';
+  if (['court', 'preservation'].includes(kind.value) && !(values.amount > 0)) {
+    ui.toast('请填写大于零的标的额', 'err');
+    return;
+  }
   try {
-    result.value = (await api.post('/tools/calc', { calcKind: kind.value, ...values })).text;
-  } catch (e) { ui.toast(e.message, 'err'); }
+    const response = await api.post('/tools/calc', { calcKind: kind.value, ...values });
+    if (id === calculation) result.value = response.text;
+  } catch (e) {
+    if (id === calculation) ui.toast(e.message, 'err');
+  }
 }
 async function run(action, payload) {
   if (!user.user && !await user.requireLogin()) return;
@@ -51,17 +69,28 @@ async function run(action, payload) {
     router.push('/chat/' + chat.current.id);
   } catch (e) { ui.toast(e.message, 'err'); }
 }
-function draft([, action, docKind, withAmount]) {
+function draft(doc) {
+  const [, action, docKind, withAmount] = doc;
+  docAmount.value = '';
+  pendingDoc.value = withAmount ? doc : null;
+  if (withAmount) return;
   const payload = {};
   if (docKind) payload.docKind = docKind;
-  if (withAmount) payload.amount = values.amount;
   if (action === 'research_query') payload.question = '民间借贷利息如何计算';
+  run(action, payload);
+}
+function confirmAmount() {
+  if (!pendingDoc.value || !Number.isFinite(docAmount.value) || docAmount.value <= 0) return;
+  const [, action, docKind] = pendingDoc.value;
+  const payload = { amount: docAmount.value };
+  if (docKind) payload.docKind = docKind;
+  pendingDoc.value = null;
   run(action, payload);
 }
 </script>
 
 <template>
-  <PageLayout title="法律工具" subtitle="诉讼费、利息、劳动补偿、工伤补助按规则计算；文书草稿可下载 Word">
+  <PageLayout class="tools-page" title="法律工具" subtitle="诉讼费、利息、劳动补偿、工伤补助按规则计算；文书草稿可下载 Word">
     <div class="panel panel-pad" style="margin-bottom:14px">
       <div class="tabs" style="margin-bottom:12px">
         <button v-for="(label, id) in tabs" :key="id" class="tab" :class="{ on: kind === id }" @click="kind = id">{{ label }}</button>
@@ -100,6 +129,34 @@ function draft([, action, docKind, withAmount]) {
       <div style="display:flex;flex-wrap:wrap;gap:8px">
         <button v-for="doc in docs" :key="doc[0]" class="btn outline sm" @click="draft(doc)">{{ doc[0] }}</button>
       </div>
+      <form v-if="pendingDoc" class="doc-amount field" @submit.prevent="confirmAmount">
+        <label for="doc-amount">{{ pendingDoc[0] }} · 请确认本次金额（元）</label>
+        <input id="doc-amount" v-model="docAmount" type="number" required min="0.01" step="0.01" placeholder="请单独填写本次金额">
+        <div>
+          <button class="btn primary" type="submit">确认金额并生成</button>
+          <button class="btn ghost" type="button" @click="pendingDoc = null">取消</button>
+        </div>
+      </form>
     </div>
   </PageLayout>
 </template>
+
+<style scoped>
+.doc-amount { margin-top: 16px; max-width: 420px; }
+.doc-amount input { margin-block: 6px 10px; }
+.tabs { flex-wrap: wrap; }
+.tab { white-space: nowrap; }
+.form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.field, .field input, .field select { min-width: 0; max-width: 100%; }
+@media (max-width: 760px) {
+  .tools-page :deep(.topbar) { height: auto; padding: 10px 12px; flex-wrap: wrap; gap: 8px; }
+  .tools-page :deep(.topbar .right) { flex-wrap: wrap; margin-left: auto; gap: 10px; }
+  .tools-page :deep(.top-link) { white-space: nowrap; }
+  .tools-page :deep(.user-chip .nm) { display: none; }
+  .tools-page :deep(.page-inner) { padding-inline: 12px; }
+  .tools-page :deep(.panel-pad) { padding: 14px; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .tab { padding-inline: 10px; }
+  .tab, .field label, .field input, .field select, .btn, textarea { font-size: 15px; }
+}
+</style>
