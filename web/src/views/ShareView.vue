@@ -31,6 +31,7 @@ onMounted(async () => {
           <div v-if="m.role === 'user'" style="white-space: pre-wrap; font-size: 14px">{{ m.content }}</div>
           <div v-else class="md" v-html="renderMd(m.content)"></div>
         </div>
+        <div v-if="share.expiresAt" style="text-align: center; font-size: 12px; color: #9aa7b4; margin-top: 8px">本分享有效至 {{ fmtTime(share.expiresAt) }}</div>
         <div style="text-align: center; font-size: 12px; color: #9aa7b4; margin-top: 24px">内容由 AI 生成，仅供参考，不构成正式法律意见 · 智数 AI 律师</div>
       </template>
     </div>

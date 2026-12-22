@@ -50,9 +50,11 @@ function breakdownLines(bd) {
 /* ---------------- 首轮友好提醒（阶梯式施压 · 第一阶） ---------------- */
 function reminderScript(f = {}, bd) {
   const b = f.dueDate ? bd || interestBreakdown(f) : interestBreakdown({ unpaid: f.unpaid });
-  const debtor = f.debtor || '贵司';
+  const debtor = f.debtor || '待确认';
+  const discuss = f.collectionHistory === '催过对方表示资金困难';
   const contact = f.contact || '经办人';
   const { reminder: deadline, escalation } = f.schedule || schedule();
+  const request = discuss ? '理解您近期资金周转不易，我们愿意一起商量。请在 ' + deadline + ' 前回复可行的付款安排' : '请在 ' + deadline + ' 前核对并结清';
   const offer = f.dueDate && b.days
     ? '违约金可减免 5%，减免金额 ' + fmtMoney(b.waiver) + ' 元，实际应付 ' + fmtMoney(b.waiverTotal) + ' 元'
     : '暂不计算逾期费用和减免金额';
@@ -61,20 +63,20 @@ function reminderScript(f = {}, bd) {
     ``,
     `- 提醒对象：${debtor}（${contact}）`,
     `- 接收邮箱：${f.email || '待确认'}`,
-    `- 结清期限：${deadline} 前，${offer}。`,
+    `- ${discuss ? '协商回复期限' : '结清期限'}：${deadline} 前，${offer}。`,
     ``,
     `### 一、邮件正文`,
     `**主题**：关于双方合作项下款项的付款提醒（${deadline} 前）`,
     ``,
-    `${debtor} ${contact}：`,
+    `${debtor}${debtor === contact ? '' : ' ' + contact}：`,
     ``,
-    `　　您好！经双方对账，截至 ${dateStr()}，贵司尚欠我司款项如下：`,
+    `　　您好！${legal.causeText(f) ? legal.causeText(f) + '。' : ''}截至 ${dateStr()}，${legal.salutation(f)}尚欠我司款项如下：`,
     ``,
     ...(f.dueDate && b.days ? breakdownLines(b) : ['本金 ' + fmtMoney(b.principal) + ' 元']).map((l) => '　　' + l.replace(/^- /, '· ')),
     ``,
-    `　　请在 ${deadline} 前核对并结清，${offer}。`,
+    `　　${request}，${offer}。`,
     ``,
-    `　　如贵司对金额或货物有异议，请在收到本邮件后 2 个工作日内书面回复并提供依据，我司将及时核对。感谢配合！`,
+    `　　如${legal.salutation(f)}对金额或欠款事由有异议，请在收到本邮件后 2 个工作日内书面回复并提供依据，我司将及时核对。感谢配合！`,
     ``,
     `　　付款账户：户名 ${f.creditor || '待确认'}；开户行 ${f.account || '待确认'}；备注请注明合同编号 ${f.contractNo || '—'}。`,
     ``,
@@ -82,13 +84,13 @@ function reminderScript(f = {}, bd) {
     `　　${dateStr()}`,
     ``,
     `### 二、电话提醒话术（AI 外呼 / 法务致电，通话全程录音）`,
-    `1. 开场（0:00）：“${contact}您好，我是${f.creditor || '待确认'}法务部工作人员，关于贵司尚欠我司 ${fmtMoney(b.principal)} 元货款一事与您沟通，本次通话将全程录音，仅用于双方沟通记录。”`,
+    `1. 开场（0:00）：“${contact}您好，我是${f.creditor || '待确认'}法务部工作人员，关于${legal.salutation(f)}尚欠我司 ${fmtMoney(b.principal)} 元款项一事与您沟通，本次通话将全程录音，仅用于双方沟通记录。”`,
     `2. 确认身份：核对对方姓名、职务及是否负责该笔款项的付款审批。`,
     `3. 陈述事实：合同编号 ${f.contractNo || '—'}，应付总额 ${fmtMoney(f.total || 0)} 元，已付 ${fmtMoney(f.paid || 0)} 元，尚欠本金 ${fmtMoney(b.principal)} 元${b.days ? `，已逾期 ${b.days} 天` : ''}。`,
-    `4. 给出方案：请在 ${deadline} 前结清，${offer}。`,
+    `4. 给出方案：${request}，${offer}。`,
     `5. 确认安排：请对方明确付款时间、金额与付款账户，并约定今日内回复书面确认。`,
     `6. 异议处理：对方提出质量/对账异议的，请其提供书面证据与具体批次，记录后转交核对，不现场争执。`,
-    `7. 收尾：“感谢您的配合，我稍后将本方案发送至贵司邮箱，请您查收并回复确认。如 ${deadline} 前未收到款项或书面方案，我司将按流程升级处理，感谢理解。”`,
+    `7. 收尾：“感谢您的配合，我稍后将本方案发送至${legal.salutation(f)}邮箱，请您查收并回复确认。如 ${deadline} 前未收到款项或书面方案，我司将按流程升级处理，感谢理解。”`,
     ``,
     `### 三、阶梯式跟进节奏（系统自动提示）`,
     `| 阶段 | 时间 | 动作 | 当前状态 |`,
@@ -134,16 +136,16 @@ function simulateCall(opts = {}) {
   const recordingFile = callId + '.mp3';
   const mm = (s) => `${pad2(Math.floor(s / 60))}:${pad2(s % 60)}`;
   const L = [];
-  L.push(`【${mm(0)}】我方（AI 法务）：${contact}您好，我是${facts.creditor || '待确认'}法务部工作人员，关于贵司${amount ? '尚欠 ' + fmtMoney(amount) + ' 元货款' : '合同款项'}一事与您沟通，本次通话将全程录音，仅用于双方沟通记录。`);
+  L.push(`【${mm(0)}】我方（AI 法务）：${contact}您好，我是${facts.creditor || '待确认'}法务部工作人员，关于${legal.salutation(facts)}${amount ? '尚欠 ' + fmtMoney(amount) + ' 元款项' : '合同款项'}一事与您沟通，本次通话将全程录音，仅用于双方沟通记录。`);
   L.push(`【${mm(12)}】对方（${contact}）：您好，我这边先了解一下情况，您说。`);
   if (kind === 'negotiation') {
-    L.push(`【${mm(25)}】我方：根据双方《购销合同》${facts.contractNo ? '（编号 ' + facts.contractNo + '）' : ''}及对账记录，贵司应付 ${fmtMoney(facts.total)} 元，已付 ${fmtMoney(facts.paid)} 元，尚欠本金 ${fmtMoney(amount)} 元${bd.days ? '，已逾期 ' + bd.days + ' 天' : ''}。我司的诉求是${data.goal || '在 取得明确还款承诺并书面确认'}。`);
+    L.push(`【${mm(25)}】我方：根据现有材料${facts.contractNo ? '（编号 ' + facts.contractNo + '）' : ''}，${legal.salutation(facts)}应付 ${fmtMoney(facts.total)} 元，已付 ${fmtMoney(facts.paid)} 元，尚欠本金 ${fmtMoney(amount)} 元${bd.days ? '，已逾期 ' + bd.days + ' 天' : ''}。我司的诉求是${data.goal || '在 取得明确还款承诺并书面确认'}。`);
     if (attitude === '明确拒绝') {
       L.push(`【${mm(48)}】对方：这个款项我们不认可，你们想起诉就起诉吧，我这边不接受任何分期方案。`);
-      L.push(`【${mm(62)}】我方：理解您的意见。如贵司对金额有异议，请于 3 日内提供书面依据及对账材料，我司将依法核对；同时提醒，逾期付款的利息、违约金及实现债权费用按合同和法律规定由违约方承担。本次沟通情况我们将如实记录。`);
+      L.push(`【${mm(62)}】我方：理解您的意见。如${legal.salutation(facts)}对金额有异议，请于 3 日内提供书面依据及对账材料，我司将依法核对；同时提醒，逾期付款的利息、违约金及实现债权费用按合同和法律规定由违约方承担。本次沟通情况我们将如实记录。`);
     } else if (attitude === '推诿拖延') {
       L.push(`【${mm(46)}】对方：最近资金确实紧张，领导也在出差，具体什么时候能付我现在定不了，再等等吧。`);
-      L.push(`【${mm(64)}】我方：理解贵司的资金安排，但需要明确可执行的方案。按我司底线：${data.bottomLine || '书面确认付款计划'}；如贵司有困难，可接受${data.concession || '协商分期'}。请您今天内给出第一笔款项的金额和日期。`);
+      L.push(`【${mm(64)}】我方：理解${legal.salutation(facts)}的资金安排，但需要明确可执行的方案。按我司底线：${data.bottomLine || '书面确认付款计划'}；如${legal.salutation(facts)}有困难，可接受${data.concession || '协商分期'}。请您今天内给出第一笔款项的金额和日期。`);
       L.push(`【${mm(82)}】对方：那我先跟领导汇报一下，明天给您答复。`);
     } else if (attitude === '愿意协商') {
       L.push(`【${mm(44)}】对方：金额我们核对过没有异议，确实是我们这边资金周转出了点问题，愿意配合解决。`);
@@ -154,25 +156,26 @@ function simulateCall(opts = {}) {
       L.push('【00:44】对方：我还需要核对材料，稍后答复。');
     }
   } else if (kind === 'letter') {
-    L.push(`【${mm(24)}】我方：我司已委托律师事务所就贵司拖欠货款事宜出具《律师函》，今日已通过邮件发送，特此电话告知，请查收并及时处理。`);
+    L.push(`【${mm(24)}】我方：我司已委托律师事务所就${legal.salutation(facts)}拖欠款项事宜出具《律师函》，今日已通过邮件发送，特此电话告知，请查收并及时处理。`);
     L.push(`【${mm(46)}】对方：${attitude === '明确拒绝' ? '收到了，但我们目前没有付款计划。' : '好的，我这边查收一下，会和领导汇报。'}`);
-    L.push(`【${mm(62)}】我方：律师函载明请贵司于收到之日起 7 日内支付欠款本金 ${fmtMoney(amount)} 元及逾期利息、违约金，逾期我司将依法提起诉讼并申请财产保全，由此产生的诉讼费、保全费、律师费将由贵司承担。请您务必重视。`);
+    L.push(`【${mm(62)}】我方：律师函载明请${legal.salutation(facts)}于收到之日起 7 日内支付欠款本金 ${fmtMoney(amount)} 元及逾期利息、违约金，逾期我司将依法提起诉讼并申请财产保全，由此产生的诉讼费、保全费、律师费将由${legal.salutation(facts)}承担。请您务必重视。`);
   } else {
-    L.push(`【${mm(22)}】我方：尚欠本金 ${fmtMoney(amount)} 元，请在 ${deadline} 前结清。${offer}`);
+    const request = facts.collectionHistory === '催过对方表示资金困难' ? '我们愿意协商，请在 ' + deadline + ' 前回复付款计划' : '请在 ' + deadline + ' 前结清';
+    L.push(`【${mm(22)}】我方：尚欠本金 ${fmtMoney(amount)} 元，${request}。${offer}`);
     if (attitude === '明确拒绝') {
       L.push(`【${mm(45)}】对方：我们没钱，也不认可这个金额，你们爱怎么处理怎么处理。`);
-      L.push(`【${mm(60)}】我方：如贵司对金额有异议，请于 2 个工作日内书面提出并附依据；否则我司将按流程升级发送正式催款函及律师函。本次通话已录音存档。`);
+      L.push(`【${mm(60)}】我方：如${legal.salutation(facts)}对金额有异议，请于 2 个工作日内书面提出并附依据；否则我司将按流程升级发送正式催款函及律师函。本次通话已录音存档。`);
     } else if (attitude === '推诿拖延') {
       L.push(`【${mm(43)}】对方：最近资金紧张，领导不在，付不了，再等等吧。`);
       L.push(`【${mm(60)}】我方：请在 ${deadline} 前给出明确回复。`);
       L.push(`【${mm(78)}】对方：那我先问问领导，过两天回复你。`);
     } else {
       L.push(`【${mm(42)}】对方：金额对的，我们确实还没付，这两天安排一下。`);
-      L.push(`【${mm(56)}】我方：请确认在 ${deadline} 前结清。`);
+      L.push(`【${mm(56)}】我方：${request}。`);
       L.push(`【${mm(74)}】对方：可以，我收到邮件后确认。`);
     }
   }
-  L.push(`【${mm(durationSec - 6)}】我方：感谢您的接听，本次通话已录音存档，后续书面材料将发送至贵司邮箱，祝您工作顺利。`);
+  L.push(`【${mm(durationSec - 6)}】我方：感谢您的接听，本次通话已录音存档，后续书面材料将发送至${legal.salutation(facts)}邮箱，祝您工作顺利。`);
   const resultLabel = attitude === '明确拒绝'
     ? '对方明确拒绝沟通，建议升级律师函 / 线上立案'
     : attitude === '推诿拖延'
@@ -221,7 +224,7 @@ function negotiationOutline(d = {}) {
     `| 债务人 | ${d.debtor || name} | — | — |`,
     ``,
     `### 二、事实陈述`,
-    `- 债权基础：双方签订的《购销合同》${d.contractNo ? '（编号 ' + d.contractNo + '）' : ''}及发票、送货单、对账单；`,
+    `- ${legal.causeText(d) || '欠款成因：待补充'}${d.contractNo ? '（合同编号 ' + d.contractNo + '）' : ''}；`,
     `- 应付总额：${fmtMoney(d.total || amount)} 元，已付：${fmtMoney(d.paid || 0)} 元，**尚欠本金：${fmtMoney(amount)} 元（${toChineseAmount(amount)}）**；`,
     d.dueDate ? `- 约定付款日：${d.dueDate}${bd.days ? '，已逾期 ' + bd.days + ' 天' : ''}；` : `- 约定付款日：待确认；`,
     bd.days ? `- 逾期利息：${fmtMoney(bd.interest)} 元；违约金：${fmtMoney(bd.penalty)} 元；合计：${fmtMoney(bd.totalDue)} 元；` : `- 逾期利息/违约金：暂未起算；`,
@@ -248,10 +251,10 @@ function negotiationOutline(d = {}) {
     `- **退出条件**：对方明确拒绝、否认债务或拒绝任何书面承诺的，结束谈判并转律师函 / 线上立案。`,
     ``,
     `### 六、沟通话术与异议应对`,
-    `- 开场：“${name}您好，我是${d.creditor || d.self || '待确认'}法务部工作人员，关于贵司尚欠 ${fmtMoney(amount)} 元货款一事与您沟通，本次通话将全程录音，仅用于双方沟通记录。”`,
+    `- 开场：“${name}您好，我是${d.creditor || d.self || '待确认'}法务部工作人员，关于${legal.salutation(d)}尚欠 ${fmtMoney(amount)} 元款项一事与您沟通，本次通话将全程录音，仅用于双方沟通记录。”`,
     `- 施压要点（依法依规）：陈述合同与对账事实；说明逾期利息、违约金及诉讼费、保全费、律师费由违约方承担；提示失信及限高风险；始终保留协商空间，不威胁、不辱骂、不骚扰。`,
     `- “资金紧张”：理解困难，但需今天确认第一笔款项金额与日期；`,
-    `- “货物有质量问题”：请对方提供书面证据与批次，质量争议可另行协商，但不构成拒付全部货款的正当理由；`,
+    `- “货物有质量问题”：请对方提供书面证据与批次，质量争议可另行协商，但不构成拒付全部款项的正当理由；`,
     `- “领导不在/再等等”：约定具体回电时间，并立即发送对账函与还款计划模板；`,
     `- “不认可金额”：逐项核对合同、发票、送货单、已付流水，必要时要求书面确认对账单。`,
     ``,
@@ -282,7 +285,7 @@ function genAgreement(d = {}) {
     `乙方（债务人）：${d.debtor || '待填写'}`,
     d.counterpartyName ? `乙方联系人：${d.counterpartyName}${d.phone ? '　联系电话：' + d.phone : ''}` : '',
     ``,
-    `鉴于甲乙双方存在${d.contractNo ? `《购销合同》（编号：${d.contractNo}）` : '业务合作'}项下债权债务关系，经双方友好协商，就乙方清偿欠款事宜达成如下协议：`,
+    `${legal.causeText(d) ? legal.causeText(d) + '。' : ''}${d.contractNo ? '合同编号：' + d.contractNo + '。' : ''}经双方友好协商，就乙方清偿欠款事宜达成如下协议：`,
     ``,
     `**第一条 欠款确认**`,
     `截至 ${dateStr()}，乙方确认尚欠甲方款项本金人民币 ${fmtMoney(amount)} 元（${toChineseAmount(amount)}）${d.overdueDays ? `，已逾期 ${d.overdueDays} 天` : ''}。乙方对上述金额及计算方式无异议。`,
@@ -295,7 +298,7 @@ function genAgreement(d = {}) {
     ' **第三条 付款确认**', '以实际到账记录为准。',
     ``,
     `**第四条 违约责任**`,
-    `乙方任何一期未按期足额支付的，剩余全部款项立即到期，甲方有权就全部未付款项（含逾期利息、违约金）一并主张，并有权向人民法院提起诉讼、申请财产保全；由此产生的诉讼费、保全费、保全保险费、律师费、差旅费等实现债权的费用由乙方承担。`,
+    `乙方任何一期未按期足额支付的，剩余全部款项立即到期，甲方有权就全部未付款项（含逾期利息、违约金）一并主张，并有权向人民法院提起诉讼、申请财产保全；由此产生的诉讼费、保全费、律师费、差旅费等实现债权的费用由乙方承担。`,
     ``,
     `**第五条 争议解决**`,
     `因本协议发生的争议，双方应友好协商解决；协商不成的，提交甲方所在地有管辖权的人民法院诉讼解决。`,

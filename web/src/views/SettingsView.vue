@@ -13,6 +13,8 @@ const ui = useUiStore();
 const prefs = reactive({ style: 'professional', length: 'detailed', citeLaws: true, useCases: true, askClarify: true });
 const saving = ref(false);
 const redeemCode = ref('');
+const feedback = ref('');
+const shares = ref([]);
 
 const PLAN = { free: '个人体验版', pro: '个人专业版', enterprise_basic: '企业基础版', enterprise_pro: '企业专业版', enterprise_max: '企业旗舰版' };
 const planName = computed(() => PLAN[user.user && user.user.planCode] || '个人体验版');
@@ -23,6 +25,7 @@ onMounted(async () => {
 });
 async function load() {
   try { const p = await api.get('/users/reply_preferences'); Object.assign(prefs, p); } catch (_) {}
+  try { const s = await api.get('/shares'); shares.value = s.shares || []; } catch (_) { shares.value = []; }
 }
 async function save() {
   saving.value = true;
@@ -30,6 +33,32 @@ async function save() {
 }
 async function logout() {
   await user.logout(); ui.toast('已退出登录', 'ok'); router.push('/chat');
+}
+async function exportAccount() {
+  try {
+    const dump = await api.get('/users/export');
+    const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'zhishu-account.json'; a.click();
+    ui.toast('账号数据已导出', 'ok');
+  } catch (e) { ui.toast(e.message, 'err'); }
+}
+async function cancelAccount() {
+  if (!window.confirm('注销后将删除本账号的对话、文件与文书，且不可恢复。确认继续？')) return;
+  try {
+    await api.post('/users/cancel', { confirmed: true });
+    await user.logout();
+    ui.toast('账号已注销', 'ok');
+    router.push('/chat');
+  } catch (e) { ui.toast(e.message, 'err'); }
+}
+async function sendFeedback() {
+  if (!feedback.value.trim()) return ui.toast('请填写反馈内容', 'err');
+  try { await api.post('/feedback', { content: feedback.value.trim() }); feedback.value = ''; ui.toast('反馈已提交', 'ok'); }
+  catch (e) { ui.toast(e.message, 'err'); }
+}
+async function revokeShare(id) {
+  try { await api.post('/shares/' + id + '/revoke'); ui.toast('分享已撤销', 'ok'); load(); }
+  catch (e) { ui.toast(e.message, 'err'); }
 }
 async function redeem() {
   if (!redeemCode.value.trim()) return ui.toast('请输入兑换码', 'err');
@@ -97,12 +126,29 @@ async function redeem() {
           <div class="list-row" style="cursor: pointer" @click="router.push('/growth')"><Icon name="crown" :size="16" /><div class="grow"><div class="name">成长中心</div></div><Icon name="right" :size="14" /></div>
           <div class="list-row" style="cursor: pointer" @click="router.push('/lawyer')"><Icon name="scale" :size="16" /><div class="grow"><div class="name">律师端</div></div><Icon name="right" :size="14" /></div>
           <div class="list-row" style="cursor: pointer" @click="router.push('/admin')"><Icon name="settings" :size="16" /><div class="grow"><div class="name">运营后台</div></div><Icon name="right" :size="14" /></div>
+          <div class="list-row" style="cursor: pointer" @click="router.push('/tools')"><Icon name="file" :size="16" /><div class="grow"><div class="name">法律工具</div></div><Icon name="right" :size="14" /></div>
+          <div class="list-row" style="cursor: pointer" @click="router.push('/notices')"><Icon name="message" :size="16" /><div class="grow"><div class="name">站内通知</div></div><Icon name="right" :size="14" /></div>
+        </div>
+        <div class="panel panel-pad" style="margin-top: 14px">
+          <div style="font-weight: 700; margin-bottom: 8px">意见反馈</div>
+          <textarea v-model="feedback" placeholder="请描述问题或建议" style="width: 100%; min-height: 72px; border: 1px solid #e2ecea; border-radius: 9px; padding: 8px"></textarea>
+          <button class="btn outline sm" style="margin-top: 8px" @click="sendFeedback">提交反馈</button>
+        </div>
+        <div class="panel panel-pad" style="margin-top: 14px">
+          <div style="font-weight: 700; margin-bottom: 8px">我的分享</div>
+          <div v-if="!shares.length" style="font-size: 12.5px; color: #8a97a5">暂无分享</div>
+          <div v-for="s in shares" :key="s.id" style="font-size: 12.5px; margin-bottom: 8px">
+            {{ s.title }} · {{ s.revoked ? '已撤销' : ('有效至 ' + (s.expiresAt || '').slice(0, 10)) }}
+            <button v-if="!s.revoked" class="btn ghost sm" @click="revokeShare(s.id)">撤销</button>
+          </div>
         </div>
         <div class="panel panel-pad" style="margin-top: 14px; font-size: 12.5px; color: #7a8896; line-height: 1.9">
-          <div>用户协议 · 隐私政策 · 服务协议</div>
+          <div><router-link to="/legal/terms">用户协议</router-link> · <router-link to="/legal/privacy">隐私政策</router-link> · <router-link to="/legal/service">服务协议</router-link></div>
           <div>内容由 AI 生成，仅供参考，不构成正式法律意见。</div>
         </div>
-        <button class="btn danger block" style="margin-top: 14px" @click="logout"><Icon name="logout" :size="14" /> 退出登录</button>
+        <button class="btn outline block" style="margin-top: 14px" @click="exportAccount">导出我的数据</button>
+        <button class="btn danger block" style="margin-top: 8px" @click="logout"><Icon name="logout" :size="14" /> 退出登录</button>
+        <button class="btn danger block" style="margin-top: 8px" @click="cancelAccount">注销账号</button>
       </div>
     </div>
   </PageLayout>

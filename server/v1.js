@@ -8,15 +8,20 @@ const rules = require('./rules');
  */
 module.exports = function createV1(ctx) {
   const {
-    db, legal, buildDocx, extractDocxText, now, uid, sha256, parseJson, publicUser,
+    db, legal, buildDocx, extractDocxText, extractUploadText, zipStore, now, uid, sha256, parseJson, publicUser,
     createTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
-    buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
+    LLM, buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
     buildNegotiationForm, buildLaborForm, buildConsultResponse, UPLOAD_DIR, DATA_DIR,
-    readJson, json, readBody, agents, quota,
+    readJson, json, readBody, agents, quota, toolkit,
   } = ctx;
   const fs = require('fs');
   const path = require('path');
   const crypto = require('crypto');
+  const parseUpload = extractUploadText || (async (name, buf) => {
+    const ext = path.extname(String(name || '')).toLowerCase();
+    if (ext === '.docx') return extractDocxText(buf);
+    return '';
+  });
 
   /* ---------- extra tables ---------- */
   db.exec(`
@@ -51,7 +56,17 @@ module.exports = function createV1(ctx) {
     data TEXT DEFAULT '{}',
     updated_at TEXT
   );
+  CREATE TABLE IF NOT EXISTS notices (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT, body TEXT,
+    read INTEGER DEFAULT 0, created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS feedback (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, content TEXT, contact TEXT,
+    created_at TEXT NOT NULL
+  );
   `);
+  try { db.exec('ALTER TABLE shares ADD COLUMN expires_at TEXT DEFAULT \'\''); } catch (_) {}
+  try { db.exec('ALTER TABLE shares ADD COLUMN revoked INTEGER DEFAULT 0'); } catch (_) {}
   const seedCode = db.prepare('SELECT COUNT(*) AS c FROM redemptions').get().c;
   if (!seedCode) {
     const ins = db.prepare('INSERT INTO redemptions (code, kind, value) VALUES (?,?,?)');
@@ -93,9 +108,18 @@ module.exports = function createV1(ctx) {
   function userOf(req) {
     const token = tokenOf(req);
     if (!token) return null;
+    if (token.startsWith('zsk_')) {
+      const row = db.prepare('SELECT * FROM api_keys WHERE key = ?').get(token);
+      if (!row) return null;
+      try { db.prepare('UPDATE api_keys SET calls = calls + 1 WHERE id = ?').run(row.id); } catch (_) {}
+      return db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id) || null;
+    }
     const s = db.prepare('SELECT * FROM sessions WHERE token = ?').get(token);
     if (!s) return null;
     return db.prepare('SELECT * FROM users WHERE id = ?').get(s.user_id) || null;
+  }
+  function addNotice(userId, title, body) {
+    try { db.prepare('INSERT INTO notices (id, user_id, title, body, read, created_at) VALUES (?,?,?,?,?,?)').run(uid('ntc_'), userId, title, body, 0, now()); } catch (_) {}
   }
   function setSessionCookie(res, token) {
     res.setHeader('Set-Cookie', `sessionID=${token}; Path=/; Max-Age=${90 * 86400}; HttpOnly; SameSite=Lax`);
@@ -139,7 +163,7 @@ module.exports = function createV1(ctx) {
     const meta = m.meta || {};
     const events = [];
     if (meta.trace && meta.trace.length) events.push({ event: 'trace', data: { trace: meta.trace } });
-    if (meta.thinking) events.push({ event: 'thinking', data: { text: meta.thinking } });
+    if (meta.thinking) events.push({ event: 'thinking', data: { text: '' } });
     const text = String(m.content || '');
     const chunks = text.match(/[\s\S]{1,8}/g) || [];
     for (const c of chunks) events.push({ event: 'delta', data: { text: c } });
@@ -229,7 +253,7 @@ module.exports = function createV1(ctx) {
         return ok(res, { token, user: userOut(user) });
       }
       if (pathname === '/api/v1/plans' && method === 'GET') {
-        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ id: p.id, code: p.code, name: p.name, price: p.price, period: p.period, audience: p.audience, features: parseJson(p.features, []), badge: p.badge }));
+        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ id: p.id, code: p.code, name: p.name, price: p.price, period: p.period, audience: p.audience, features: parseJson(p.features, []).filter(item => !/责任险|保险/.test(item)), badge: p.badge }));
         return ok(res, { plans: rows });
       }
       if (pathname === '/api/v1/lawyers' && method === 'GET') {
@@ -252,9 +276,21 @@ module.exports = function createV1(ctx) {
       if (shareM && method === 'GET') {
         const s = db.prepare('SELECT * FROM shares WHERE id = ?').get(shareM[1]);
         if (!s) return fail(res, 404, '分享不存在');
-        return ok(res, { share: { id: s.id, title: rules.mask(s.title), payload: rules.maskPayload(parseJson(s.payload, {})), createdAt: s.created_at } });
+        if (s.revoked) return fail(res, 404, '分享已撤销');
+        if (s.expires_at && s.expires_at < now()) return fail(res, 404, '分享已过期');
+        return ok(res, { share: { id: s.id, title: rules.mask(s.title), payload: rules.maskPayload(parseJson(s.payload, {})), createdAt: s.created_at, expiresAt: s.expires_at || '' } });
       }
       if (pathname === '/api/v1/carousel_banners/home' && method === 'GET') return ok(res, { banners: BANNERS });
+      if (pathname.startsWith('/api/v1/legal/') && method === 'GET') {
+        const kind = pathname.slice('/api/v1/legal/'.length);
+        const pages = {
+          terms: { title: '用户协议', content: '欢迎使用智数 AI 律师。本服务提供法律信息整理、文书草稿与流程辅助，不构成律师执业意见。金额、日期与状态由规则计算。高风险动作须人工确认。您应保证提交材料来源合法，不得利用本服务从事违法活动。' },
+          privacy: { title: '隐私政策', content: '我们仅在提供服务所必需的范围内处理您的账号、对话、上传文件与操作记录。演示环境数据保存在本地。未经授权，不会将您的对话用于模型训练。您可导出或申请注销账号。' },
+          service: { title: '服务协议', content: 'AI 生成内容仅供参考，不构成正式法律意见。标的额达到 50 万元将标记人工复核。发送、盖章、提交、支付须您确认后才会执行。支付、短信、法院立案在当前环境为模拟流程。' },
+        };
+        if (!pages[kind]) return fail(res, 404, '页面不存在');
+        return ok(res, pages[kind]);
+      }
       if (pathname.startsWith('/api/v1/carousel_banners/') && method === 'POST') return ok(res, { ok: true });
       if (pathname === '/api/v1/growth/rules' && method === 'GET') return ok(res, { rules: GROWTH_RULES });
       if (pathname === '/api/v1/growth/levels' && method === 'GET') return ok(res, { levels: GROWTH_LEVELS });
@@ -373,12 +409,12 @@ module.exports = function createV1(ctx) {
           resp = { intent: 'consult', text: '抱歉，处理过程中出现异常：' + (err && err.message ? err.message : '未知错误') + '。请稍后重试。', cards: [], trace: [] };
         }
         const trace = resp.trace || [];
-        const meta = { intent: resp.intent, manualReview: !!resp.manualReview, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, trace, thinking: resp.thinking || '' };
+        const meta = { intent: resp.intent, manualReview: !!resp.manualReview, cards: resp.cards || [], taskId: resp.taskId || null, filingId: resp.filingId || null, trace, thinking: '' };
         const saved = addMessage(conv.id, 'assistant', resp.text, meta);
         agents.saveRun({ userId: user.id, convId: conv.id, msgId: saved.id, intent: resp.intent, via: (trace[0] && trace[0].via) || 'rule', trace });
         const events = [];
         if (trace.length) events.push({ event: 'trace', data: { trace } });
-        if (resp.thinking) events.push({ event: 'thinking', data: { text: resp.thinking } });
+        if (resp.thinking) events.push({ event: 'thinking', data: { text: '' } });
         const chunks = resp.text.match(/[\s\S]{1,6}/g) || [];
         for (const c of chunks) events.push({ event: 'delta', data: { text: c } });
         for (const card of resp.cards || []) events.push({ event: 'card', data: { card } });
@@ -457,11 +493,10 @@ module.exports = function createV1(ctx) {
         const ext = path.extname(name).toLowerCase().slice(0, 10);
         const fp = path.join(UPLOAD_DIR, id + ext);
         fs.writeFileSync(fp, buf);
-        let text = '';
-        if (ext === '.docx') text = extractDocxText(buf);
-        else if (['.txt', '.md', '.markdown', '.json', '.csv', '.html', '.htm'].includes(ext)) text = buf.toString('utf8').slice(0, 200000);
+        const text = await parseUpload(name, buf, mime, LLM);
         db.prepare('INSERT INTO files (id, user_id, name, mime, size, text, path, created_at) VALUES (?,?,?,?,?,?,?,?)').run(id, user.id, name, mime, buf.length, text, fp, now());
-        return ok(res, { file: { id, name, size: buf.length, mime, hasText: text.length > 0, textPreview: text.slice(0, 200) } });
+        return ok(res, { file: { id, name, size: buf.length, mime, hasText: text.length > 0, textPreview: text.slice(0, 200),
+          ...(b.intake === true ? require('./intake').preview({ id, name, text }, b.baseline || {}) : {}) } });
       }
       const fileM = pathname.match(/^\/api\/v1\/files\/([\w]+)$/);
       if (fileM && method === 'GET') {
@@ -472,6 +507,15 @@ module.exports = function createV1(ctx) {
 
       /* ===== knowledge ===== */
       if (pathname === '/api/v1/knowledge/tree' && method === 'GET') return ok(res, { folders: kbTree(user.id) });
+      if (pathname === '/api/v1/knowledge/files' && method === 'GET') {
+        const rows = db.prepare("SELECT id, name FROM kb_items WHERE user_id = ? AND kind = 'file' ORDER BY created_at DESC LIMIT 200").all(user.id);
+        return ok(res, { items: rows });
+      }
+      if (pathname === '/api/v1/knowledge/search' && method === 'GET') {
+        const q = String(url.searchParams.get('q') || '').trim();
+        const hits = agents.kbSearch(user.id, q, 20);
+        return ok(res, { hits });
+      }
       if (pathname === '/api/v1/knowledge/items' && method === 'GET') {
         const parentId = url.searchParams.get('parentId') || '';
         return ok(res, { items: kbItems(user.id, parentId) });
@@ -493,9 +537,7 @@ module.exports = function createV1(ctx) {
           const ext = path.extname(name).toLowerCase().slice(0, 10);
           const fp = path.join(UPLOAD_DIR, id + ext);
           fs.writeFileSync(fp, buf);
-          let text = '';
-          if (ext === '.docx') text = extractDocxText(buf);
-          else if (['.txt', '.md', '.markdown', '.json', '.csv', '.html', '.htm'].includes(ext)) text = buf.toString('utf8').slice(0, 200000);
+          const text = await parseUpload(name, buf, b.mime || '', LLM);
           db.prepare('INSERT INTO files (id, user_id, name, mime, size, text, path, created_at) VALUES (?,?,?,?,?,?,?,?)').run(id, user.id, name, b.mime || '', buf.length, text, fp, now());
           fileId = id;
         }
@@ -678,8 +720,20 @@ module.exports = function createV1(ctx) {
         if (!c) return fail(res, 404, '会话不存在');
         const id = uid('sh_');
         const msgs = convMessages(c.id).filter((m) => m.id !== b.excludeId);
-        db.prepare('INSERT INTO shares (id, user_id, conv_id, title, payload, created_at) VALUES (?,?,?,?,?,?)').run(id, user.id, c.id, rules.mask(c.title), JSON.stringify({ messages: rules.maskPayload(msgs) }), now());
-        return ok(res, { id, url: `/share/${id}` });
+        const days = Math.min(90, Math.max(1, Number(b.expiresInDays || 7)));
+        const exp = new Date(Date.now() + days * 86400000).toISOString();
+        db.prepare('INSERT INTO shares (id, user_id, conv_id, title, payload, created_at, expires_at, revoked) VALUES (?,?,?,?,?,?,?,?)').run(id, user.id, c.id, rules.mask(c.title), JSON.stringify({ messages: rules.maskPayload(msgs) }), now(), exp, 0);
+        addNotice(user.id, '对话已分享', `分享链接 /share/${id} 将于 ${exp.slice(0, 10)} 过期。`);
+        return ok(res, { id, url: `/share/${id}`, expiresAt: exp });
+      }
+      if (pathname === '/api/v1/shares' && method === 'GET') {
+        const rows = db.prepare('SELECT id, title, created_at, expires_at, revoked FROM shares WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(user.id);
+        return ok(res, { shares: rows.map((s) => ({ id: s.id, title: s.title, createdAt: s.created_at, expiresAt: s.expires_at || '', revoked: !!s.revoked, url: '/share/' + s.id })) });
+      }
+      const shareRevokeM = pathname.match(/^\/api\/v1\/shares\/([\w]+)\/revoke$/);
+      if (shareRevokeM && method === 'POST') {
+        db.prepare('UPDATE shares SET revoked = 1 WHERE id = ? AND user_id = ?').run(shareRevokeM[1], user.id);
+        return ok(res, { ok: true });
       }
       if (pathname === '/api/v1/apikeys' && method === 'GET') {
         const rows = db.prepare('SELECT id, name, key, calls, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC').all(user.id);
@@ -700,6 +754,93 @@ module.exports = function createV1(ctx) {
         let agentRuns = 0, llmCalls = 0;
         try { agentRuns = c('agent_runs'); llmCalls = c('llm_logs'); } catch (_) {}
         return ok(res, { stats: { users: c('users'), conversations: c('conversations'), messages: c('messages'), documents: c('documents'), filings: c('filings'), evidence: c('evidence'), ordersPaid: paid, agentRuns, llmCalls } });
+      }
+
+      if (pathname === '/api/v1/tools/calc' && method === 'POST') {
+        const b = await readJson(req);
+        const report = (toolkit || require('./toolkit')).calcReport(b.calcKind || b.kind || 'interest', b);
+        if (report.error) return fail(res, 400, report.error);
+        return ok(res, report);
+      }
+      if (pathname === '/api/v1/tools/optimize' && method === 'POST') {
+        const b = await readJson(req);
+        return ok(res, { text: (toolkit || require('./toolkit')).optimizeQuestion(b.text || '') });
+      }
+      if (pathname === '/api/v1/notices' && method === 'GET') {
+        const rows = db.prepare('SELECT * FROM notices WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(user.id);
+        return ok(res, { notices: rows.map((n) => ({ id: n.id, title: n.title, body: n.body, read: !!n.read, createdAt: n.created_at })), unread: rows.filter((n) => !n.read).length });
+      }
+      const noticeM = pathname.match(/^\/api\/v1\/notices\/([\w]+)\/read$/);
+      if (noticeM && method === 'POST') {
+        db.prepare('UPDATE notices SET read = 1 WHERE id = ? AND user_id = ?').run(noticeM[1], user.id);
+        return ok(res, { ok: true });
+      }
+      if (pathname === '/api/v1/feedback' && method === 'POST') {
+        const b = await readJson(req);
+        const content = String(b.content || '').trim();
+        if (content.length < 4) return fail(res, 400, '请填写反馈内容');
+        const id = uid('fb_');
+        db.prepare('INSERT INTO feedback (id, user_id, content, contact, created_at) VALUES (?,?,?,?,?)').run(id, user.id, content.slice(0, 2000), String(b.contact || '').slice(0, 40), now());
+        addNotice(user.id, '反馈已收到', '我们已记录您的意见，感谢帮助改进产品。');
+        return ok(res, { id });
+      }
+      if (pathname === '/api/v1/users/export' && method === 'GET') {
+        const dump = {
+          user: userOut(user),
+          conversations: db.prepare('SELECT id, title, created_at, updated_at FROM conversations WHERE user_id = ?').all(user.id),
+          documents: db.prepare('SELECT id, doc_type, title, created_at FROM documents WHERE user_id = ?').all(user.id),
+          tasks: db.prepare('SELECT id, type, title, status, created_at FROM tasks WHERE user_id = ?').all(user.id),
+          evidence: db.prepare('SELECT id, name, kind, hash, created_at FROM evidence WHERE user_id = ?').all(user.id),
+          exportedAt: now(),
+        };
+        return ok(res, dump);
+      }
+      if (pathname === '/api/v1/users/cancel' && method === 'POST') {
+        const issue = rules.confirmationIssue('account_cancel', (await readJson(req))?.confirmed);
+        if (issue) return fail(res, 400, issue);
+        const convs = db.prepare('SELECT id FROM conversations WHERE user_id = ?').all(user.id);
+        for (const c of convs) db.prepare('DELETE FROM messages WHERE conv_id = ?').run(c.id);
+        for (const table of ['conversations', 'files', 'kb_items', 'documents', 'tasks', 'filings', 'evidence', 'expert_reviews', 'orders', 'consultations', 'shares', 'api_keys', 'notices', 'feedback', 'sessions']) {
+          try { db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(user.id); } catch (_) {}
+        }
+        try { db.prepare('DELETE FROM user_prefs WHERE user_id = ?').run(user.id); } catch (_) {}
+        try { db.prepare('DELETE FROM growth WHERE user_id = ?').run(user.id); } catch (_) {}
+        db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+        res.setHeader('Set-Cookie', 'sessionID=; Path=/; Max-Age=0');
+        return ok(res, { ok: true });
+      }
+      if (pathname === '/api/v1/evidence/catalog' && method === 'POST') {
+        const rows = db.prepare('SELECT name, kind, source FROM evidence WHERE user_id = ? ORDER BY created_at ASC LIMIT 200').all(user.id);
+        const files = db.prepare('SELECT name, text FROM files WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').all(user.id);
+        const items = [...rows, ...files.map((f) => ({ name: f.name, kind: (toolkit || require('./toolkit')).evidenceKind(f.name, f.text), source: '用户上传' }))];
+        return ok(res, (toolkit || require('./toolkit')).evidenceCatalog(items));
+      }
+      if (pathname === '/api/v1/evidence/export' && method === 'GET') {
+        const rows = db.prepare('SELECT name, kind, source, hash, created_at FROM evidence WHERE user_id = ? ORDER BY created_at ASC').all(user.id);
+        const cat = (toolkit || require('./toolkit')).evidenceCatalog(rows);
+        const pack = zipStore || require('./docgen').zipStore;
+        const buf = pack([
+          { name: '证据目录.md', data: cat.markdown },
+          { name: '证据清单.json', data: JSON.stringify(rows, null, 2) },
+          { name: '说明.txt', data: '本证据包由智数 AI 律师导出，哈希用于核验材料是否被改动。内容由 AI 生成，仅供参考，不构成正式法律意见。' },
+        ]);
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': "attachment; filename*=UTF-8''evidence-pack.zip",
+          'Content-Length': buf.length,
+        });
+        return res.end(buf);
+      }
+      if (pathname === '/api/v1/timeline' && method === 'GET') {
+        const tasks = db.prepare('SELECT id, type, title, status, created_at FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').all(user.id);
+        const filings = db.prepare('SELECT id, cause, status, created_at FROM filings WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').all(user.id);
+        const evidence = db.prepare('SELECT id, name, kind, created_at FROM evidence WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').all(user.id);
+        const items = [
+          ...tasks.map((t) => ({ at: t.created_at, kind: '任务', title: t.title, status: t.status })),
+          ...filings.map((f) => ({ at: f.created_at, kind: '立案', title: f.cause, status: f.status })),
+          ...evidence.map((e) => ({ at: e.created_at, kind: '证据', title: e.name, status: e.kind })),
+        ].sort((a, b) => String(b.at).localeCompare(String(a.at)));
+        return ok(res, { items });
       }
 
       return fail(res, 404, '接口不存在', 404);

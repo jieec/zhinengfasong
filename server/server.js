@@ -4,14 +4,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { db, UPLOAD_DIR, now, uid } = require('./db');
-const { buildDocx, extractDocxText } = require('./docgen');
+const { buildDocx, extractDocxText, zipStore } = require('./docgen');
+const { extractUploadText } = require('./parse');
+const toolkit = require('./toolkit');
 const legal = require('./legal');
 const rules = require('./rules');
 const playbook = require('./playbook');
 const quota = require('./quota')({ db, now, uid });
+const ENV_FILE = path.join(__dirname, '..', '.env');
+if (!process.env.ZHISHU_SKIP_DOTENV && fs.existsSync(ENV_FILE)) {
+  try { process.loadEnvFile(ENV_FILE); } catch (_) { /* 本地 .env 读失败时继续用已有环境变量 */ }
+}
 function logLlmCall(userId, scene, tier, ms, ok, fallback) {
   try {
-    const model = tier === 'small' ? LLM.smallModel : tier === 'reasoning' ? LLM.reasoningModel : LLM.mainModel;
+    const model = LLM.modelFor ? LLM.modelFor({ tier, role: scene === 'contract_qa' ? 'contract' : scene }) : (tier === 'small' ? LLM.smallModel : tier === 'reasoning' ? LLM.reasoningModel : LLM.mainModel);
     db.prepare('INSERT INTO llm_logs (id, user_id, scene, tier, model, latency_ms, ok, fallback, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(uid('llm_'), userId || '', scene, tier || 'main', model || '', ms || 0, ok ? 1 : 0, fallback ? 1 : 0, now());
   } catch (_) { /* 日志失败不影响主流程 */ }
@@ -86,7 +92,7 @@ function ensureConversation(userId, convId, titleSeed) {
 }
 function convMessages(convId) {
   return db.prepare('SELECT * FROM messages WHERE conv_id = ? ORDER BY created_at ASC, rowid ASC').all(convId).map((m) => ({
-    id: m.id, role: m.role, content: m.content, meta: parseJson(m.meta, {}), createdAt: m.created_at,
+    id: m.id, role: m.role, content: m.content, meta: { ...parseJson(m.meta, {}), thinking: '' }, createdAt: m.created_at,
   }));
 }
 function createTask(userId, convId, type, title, data = {}) {
@@ -148,8 +154,9 @@ function callTranscriptDoc(call, facts = {}) {
 
 /* ---------------- intent responders ---------------- */
 const intake = require('./intake');
+const dialog = require('./dialog');
 function buildCollectionResponse(user, conv, content, files, options = {}) {
-  const facts = intake.extract([content, ...files.map(f => f.text || '')].join('\n'));
+  const facts = intake.collect(content, files);
   const origin = value => facts.demo ? 'demo' : value ? 'extracted' : 'pending';
   const taskId = createTask(user.id, conv.id, 'collection', '智能催款 · ' + (facts.debtor || '待确认'), {
     ...facts, deepThink: options.deepThink, confirmedFacts: false, files: files.map(f => f.name),
@@ -169,15 +176,16 @@ function collectionForm(conv, taskId, facts) {
     { name: 'paid', label: '已付金额（元）', type: 'number', required: true },
     { name: 'unpaid', label: '尚欠本金（元，留空自动核算）', type: 'number' },
     { name: 'dueDate', label: '约定付款日期', type: 'date' },
-    { name: 'account', label: '收款账户', type: 'text', required: true },
+    { name: 'address', label: '收件地址（可留空）', type: 'text' },
+    { name: 'account', label: '收款账户（可留空）', type: 'text' },
     { name: 'email', label: '对方接收邮箱', type: 'text', required: true },
     { name: 'contact', label: '对方联系人姓名', type: 'text', required: true },
     { name: 'phone', label: '对方联系电话', type: 'text', required: true },
     { name: 'contractNo', label: '合同编号（如有）', type: 'text' },
   ];
   for (const field of fields) field.value = facts[field.name] ?? '';
-  return formCard('', '确认欠款信息', '已填信息可直接核对，付款日期不明可留空。', fields,
-    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id });
+  return intake.decorate(formCard('', '了解这笔欠款', '可跳过业务问题，下一步核对欠款信息。', fields,
+    '确认欠款信息', 'collection_confirm', { taskId, convId: conv.id }), facts);
 }
 
 function buildContractResponse(user, conv, content, files, options) {
@@ -234,11 +242,12 @@ function buildLawyerLetterForm(user, conv, content) {
       [
         { name: 'creditor', label: '委托方（我方）', type: 'text', value: '', required: true },
         { name: 'debtor', label: '收函方（对方全称）', type: 'text', value: debtor || '', placeholder: '如：北京某某商贸有限公司', required: true },
-        { name: 'amount', label: '涉及金额（元）', type: 'number', value: a.unpaid || a.total || 0, required: true },
+        { name: 'amount', label: '涉及金额（元）', type: 'number', value: a.unpaid || a.total || '', required: true },
         { name: 'dueDate', label: '付款/履行期限', type: 'date', value: '', required: false },
         { name: 'email', label: '收件邮箱', type: 'text', required: true },
-        { name: 'account', label: '收款账户', type: 'text', required: true },
-      ], '生成律师函', 'lawyer_letter_create', { convId: conv.id }),
+        { name: 'address', label: '收件地址（可留空）', type: 'text' },
+    { name: 'account', label: '收款账户（可留空）', type: 'text' },
+      ], '核对律师函基本信息', 'lawyer_letter_create', { convId: conv.id }),
   ];
   return { intent: 'lawyer_letter', text: '我可以为您起草律师函。请确认下方信息，生成后支持在线预览、Word 下载，并可在合作律所审核后模拟电子签章与送达。', cards };
 }
@@ -259,20 +268,25 @@ function buildFilingForm(user, conv, content, preset = {}) {
         { name: 'materials', label: '主体、证据及签章材料', type: 'select', options: ['待核对', '已核对'], value: preset.materials || '待核对' },
         { name: 'authority', label: '管辖及代理授权', type: 'select', options: ['待核对', '已核对'], value: preset.authority || '待核对' },
       ], '生成起诉材料并预审', 'filing_create', { convId: conv.id, taskId: preset.taskId || '' }),
+    actionsCard('立案辅助', [
+      { label: '材料清单与缺失提示', action: 'filing_checklist', cause: preset.cause || '买卖合同纠纷', convId: conv.id },
+      { label: '测算诉讼费与保全费', action: 'court_fee', amount: preset.amount || a.unpaid || a.total || 0, convId: conv.id },
+      { label: '生成保全申请书', action: 'preservation_docs', amount: preset.amount || a.unpaid || a.total || 0, convId: conv.id },
+    ]),
   ];
   return { intent: 'filing', manualReview: rules.needsReview(preset.amount || a.unpaid || a.total), text: '已进入 AI 全流程线上立案。请核对案件信息，我将生成民事起诉状、证据目录，完成材料预审校验，并模拟人民法院在线服务提交过程。', cards };
 }
 
-function buildNegotiationForm(user, conv, content, preset = {}) {
-  preset = { ...intake.extract(content), ...preset };
+function buildNegotiationForm(user, conv, content, preset = {}, files = []) {
+  preset = { ...intake.collect(content, files), ...preset };
   const amount = preset.amount;
-  const desc = '请核对预填内容及协商条件。付款日期不明可留空。';
+  const desc = '以下选择仅供制定方案参考，具体参数请在下一步核对并确认。';
   const cards = [
     formCard('form_negotiation', '电话谈判 · 沟通前信息收集', desc,
       [
         { name: 'creditor', label: '债权人', type: 'text', value: preset.creditor || '', required: true },
         { name: 'debtor', label: '债务人', type: 'text', value: preset.debtor || '', required: true },
-        { name: 'account', label: '收款账户', type: 'text', value: preset.account || '', required: true },
+        { name: 'account', label: '收款账户（可留空）', type: 'text', value: preset.account || '' },
         { name: 'email', label: '收件邮箱', type: 'text', value: preset.email || '', required: true },
         { name: 'total', label: '总额（元）', type: 'number', value: preset.total ?? '', required: true },
         { name: 'paid', label: '已付（元）', type: 'number', value: preset.paid ?? '', required: true },
@@ -280,17 +294,18 @@ function buildNegotiationForm(user, conv, content, preset = {}) {
         { name: 'counterpartyName', label: '对方联系人姓名', type: 'text', value: preset.counterpartyName || '', placeholder: '如：李强（不能填写“对方负责人”）', required: true },
         { name: 'counterpartyTitle', label: '对方职务', type: 'text', value: preset.counterpartyTitle || '', required: false },
         { name: 'phone', label: '对方联系电话', type: 'text', value: preset.phone || '', placeholder: '11 位手机号或带区号座机', required: true },
-        { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '货款催收', options: ['货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
+        { name: 'scenario', label: '谈判场景', type: 'select', value: preset.scenario || '欠款协商', options: ['欠款协商', '货款催收', '劳动争议/裁员补偿', '合同纠纷', '消费维权', '租赁纠纷'], required: true },
         { name: 'amount', label: '尚欠本金（元）', type: 'number', value: amount, required: true },
-        { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '尚未沟通', options: ['尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
-        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '取得明确还款承诺并书面确认', required: true },
-        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '须书面确认首期及余款安排', required: true },
-        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '可协商分期，具体条件另行书面确认', required: true },
+        { name: 'attitude', label: '对方当前态度', type: 'select', value: preset.attitude || '', options: ['', '待确认', '尚未沟通', '愿意协商', '推诿拖延', '明确拒绝'], required: true },
+        { name: 'goal', label: '谈判目标（沟通诉求）', type: 'text', value: preset.goal || '', required: true },
+        { name: 'bottomLine', label: '协商底线', type: 'text', value: preset.bottomLine || '', required: true },
+        { name: 'concession', label: '可让步空间', type: 'text', value: preset.concession || '', required: true },
       ], '确认事实并生成《谈判大纲》', 'negotiation_strategy', { convId: conv.id, taskId: preset.taskId || '' }),
   ];
+  intake.decorate(cards[0], preset);
   return {
     intent: 'negotiation', manualReview: rules.needsReview(amount),
-    text: intake.questions(cards[0], preset.demo),
+    text: intake.questions(cards[0], preset.demo, preset.confirmedFacts),
     cards,
   };
 }
@@ -304,21 +319,39 @@ function buildLaborForm(user, conv, content) {
         { name: 'salary', label: '月平均工资（元）', type: 'number', value: 10000, required: true },
         { name: 'years', label: '工作年限（年）', type: 'number', value: 3, required: true },
         { name: 'mode', label: '计算类型', type: 'select', value: 'N', options: ['N（经济补偿）', 'N+1（协商解除/代通知金）', '2N（违法解除赔偿金）'], required: true },
+        { name: 'city', label: '工作城市', type: 'select', value: '全国', options: ['全国', '北京', '上海', '深圳', '杭州', '成都', '广州'], required: false },
+        { name: 'unusedLeaveDays', label: '未休年假天数', type: 'number', value: 0, required: false },
+        { name: 'overtimeHours', label: '加班小时数', type: 'number', value: 0, required: false },
+        { name: 'overtimeType', label: '加班类型', type: 'select', value: '工作日', options: ['工作日', '休息日', '法定节假日'], required: false },
         { name: 'reason', label: '解除/争议原因', type: 'textarea', value: '公司以组织架构调整为由单方解除劳动合同，未提前三十日通知，也未支付经济补偿。', required: false },
       ], '计算补偿并生成仲裁申请书', 'labor_calc', { convId: conv.id }),
+    actionsCard('劳动工具', [
+      { label: '劳动争议证据清单', action: 'labor_tools', convId: conv.id },
+      { label: '起草劳动合同', action: 'extra_doc', docKind: 'labor_contract', convId: conv.id },
+    ]),
   ];
   return { intent: 'labor', text: '我可以帮您核算经济补偿金，并生成劳动仲裁申请书。请填写以下信息（计算规则：每满一年支付一个月工资；六个月以上不满一年按一年计；不满六个月支付半个月工资；高收入者按当地社平工资三倍封顶）。', cards };
 }
 
 async function buildConsultResponse(user, conv, content, files, options, intentLabel = 'consult') {
-  const text = legal.consultAnswer(content, files);
+  const { human, missing } = dialog.consultation(content);
+  if (human) return { intent: 'consult', requestHuman: true, intakeOnly: true, cards: [],
+    text: '可以申请由真人律师接手，预计通过站内消息联系。是否登记待分配工单？' };
+  if (missing.length) return { intent: 'consult', intakeOnly: true,
+    text: '为判断具体情形，请先核对以下缺项。暂不清楚的可留空。',
+    cards: [formCard('', '补充案情', '仅补充影响判断的信息。', missing.map(([name,label]) => ({ name, label, type: 'text' })),
+      '查看初步分析', 'consult_clarify', { convId: conv.id, question: rules.mask(content).slice(0,1200) })] };
+  const text = rules.safeText(legal.consultAnswer(content, files));
   const cards = [
     actionsCard('需要更稳妥的结论？', [
       { label: '发起人工专家审核', action: 'expert_review', question: content.slice(0, 300) },
       { label: '预约律师电话咨询', action: 'goto_consult' },
+      { label: '检索内置法规要点', action: 'research_query', question: content.slice(0, 300) },
+      { label: '打开法律计算器', action: 'goto_tools' },
+      ...(intentLabel === 'family' ? [{ label: '起草离婚协议书', action: 'family_docs', convId: conv.id }] : []),
     ]),
   ];
-  return { intent: intentLabel, text, cards };
+  return { intent: intentLabel, directAnswer: true, text, cards };
 }
 
 /* ---------------- action handlers ---------------- */
@@ -382,9 +415,10 @@ async function handleAction(kind, user, body, { review, manualReview, context })
       const llm = await LLM.complete([
         { role: 'system', content: SYSTEM_PROMPT + '\n' + rules.promptFor('contract') },
         { role: 'user', content: `你是合同审查专家，审查立场：${stance}。请针对以下合同条款回答用户问题，给出条款解读、风险点、具体修改建议与法律依据，使用 Markdown：\n\n条款：${rules.mask(clause).slice(0, 1500)}\n\n问题：${rules.mask(question).slice(0, 600) || '该条款有什么风险，应如何修改？'}` },
-      ], { tier: 'main', deepThink: body.options?.deepThink ?? body.deepThink, maxTokens: 3072 });
+      ], { tier: 'main', role: 'contract', deepThink: body.options?.deepThink ?? body.deepThink, maxTokens: 3072 });
       if (llm) text = review(llm, answer, clause);
-      logLlmCall(user.id, 'contract_qa', (body.options?.deepThink ?? body.deepThink) === true ? 'reasoning' : 'main', Date.now() - t0, !!llm, !llm);
+      context.modelCall = { tier: (body.options?.deepThink ?? body.deepThink) === true ? 'reasoning' : 'main', ms: Date.now() - t0, via: llm ? 'llm' : 'rule' };
+      logLlmCall(user.id, 'contract_qa', context.modelCall.tier, context.modelCall.ms, !!llm, !llm);
     }
     const doc = draftDoc({ taskId: body.taskId || null, convId: conv ? conv.id : null, docType: '条款问答', title: '合同条款问答记录', content: `**选中条款**：${clause}\n\n**问题**：${question || '该条款有什么风险，应如何修改？'}\n\n---\n\n${text}` });
     const cards = [
@@ -396,15 +430,19 @@ async function handleAction(kind, user, body, { review, manualReview, context })
   if (kind === 'labor_calc') {
     const modeRaw = String(body.mode || 'N');
     const mode = modeRaw.includes('2N') ? '2N' : modeRaw.includes('N+1') ? 'N+1' : 'N';
-    const r = legal.laborCalc(body.salary, body.years, mode);
-    const compType = mode === '2N' ? '违法解除赔偿金（2N）' : mode === 'N+1' ? '经济补偿金及代通知金（N+1）' : '经济补偿金（N）';
-    const arbitration = legal.genArbitration({
-      name: body.name, company: body.company, salary: body.salary, compensation: r.amount, compType,
-      reason: body.reason, startDate: `${new Date().getFullYear() - Math.max(1, Math.round(Number(body.years) || 1))}年`,
+    const r = toolkit.laborCalcFull({
+      salary: body.salary, years: body.years, mode, city: body.city,
+      unusedLeaveDays: body.unusedLeaveDays, overtimeHours: body.overtimeHours, overtimeType: body.overtimeType,
     });
-    const taskId = createTask(user.id, conv ? conv.id : null, 'labor', `劳动用工 · ${body.name || '咨询' }`, { salary: body.salary, years: body.years, mode, amount: r.amount });
+    const compType = mode === '2N' ? '违法解除赔偿金（2N）' : mode === 'N+1' ? '经济补偿金及代通知金（N+1）' : '经济补偿金（N）';
+    const other = Math.round((r.leavePay + r.overtimePay) * 100) / 100;
+    const arbitration = legal.genArbitration({
+      name: body.name, company: body.company, salary: body.salary, compensation: r.compensation, compType,
+      other, reason: body.reason, startDate: `${new Date().getFullYear() - Math.max(1, Math.round(Number(body.years) || 1))}年`,
+    });
+    const taskId = createTask(user.id, conv ? conv.id : null, 'labor', `劳动用工 · ${body.name || '咨询' }`, { salary: body.salary, years: body.years, mode, amount: r.compensation });
     const doc = draftDoc({ taskId, convId: conv ? conv.id : null, docType: '劳动仲裁申请书', title: '劳动仲裁申请书', content: arbitration });
-    const summary = `### 补偿金测算结果\n\n- 月平均工资：${legal.fmtMoney(body.salary)} 元\n- 工作年限：${body.years} 年（折算补偿月数 N = ${r.n}）\n- 计算类型：${compType}\n- 计发基数：${legal.fmtMoney(r.base)} 元${mode !== '2N' && Number(body.salary) > 90000 ? '（已按当地社平工资三倍封顶示例处理）' : ''}\n- **应得金额：${legal.fmtMoney(r.amount)} 元**（${legal.toChineseAmount(r.amount)}）\n\n已为您生成《劳动仲裁申请书》草稿，请核对入职时间、工资标准与解除事实后使用。\n\n> 以上为示例计算，具体以当地上年度职工月平均工资、实际工资构成与裁审口径为准。`;
+    const summary = `### 补偿金测算结果\n\n- 月平均工资：${legal.fmtMoney(r.salary)} 元\n- 工作年限：${r.years} 年（折算补偿月数 N = ${r.n}）\n- 计算类型：${compType}\n- 计发基数：${legal.fmtMoney(r.base)} 元（${r.city} 社平工资三倍封顶 ${legal.fmtMoney(r.cap)} 元）\n- **经济补偿/赔偿金：${legal.fmtMoney(r.compensation)} 元**（${legal.toChineseAmount(r.compensation)}）\n- 未休年假工资估算：${legal.fmtMoney(r.leavePay)} 元\n- 加班费估算：${legal.fmtMoney(r.overtimePay)} 元\n\n已为您生成《劳动仲裁申请书》草稿，请核对入职时间、工资标准与解除事实后使用。\n\n> ${r.note}`;
     const cards = [
       docCard(doc, { summary: '劳动仲裁申请书草稿', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
       noteCard('提示：劳动争议申请仲裁的时效期间为一年，自当事人知道或者应当知道其权利被侵害之日起计算。'),
@@ -412,11 +450,115 @@ async function handleAction(kind, user, body, { review, manualReview, context })
     return push(summary, cards, { taskId });
   }
 
+  if (kind === 'consult_clarify') {
+    const question = [body.question, body.relation, body.when, body.proof].map(intake.trim).join(' ');
+    const base = legal.consultAnswer(question);
+    return push(review(rules.safeText(base), base, question), []);
+  }
+  if (kind === 'legal_calc') {
+    const report = toolkit.calcReport(body.calcKind || 'interest', body);
+    if (report.error) return { error: report.error };
+    return push(`### 规则计算结果\n\n${report.text}`, [noteCard('金额由规则代码计算，模型不得改动数字。')]);
+  }
+  if (kind === 'collection_plan') {
+    const task = body.taskId ? db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?').get(body.taskId, user.id) : null;
+    const facts = task ? parseJson(task.data, {}) : body;
+    const text = toolkit.collectionPlan(facts);
+    const doc = draftDoc({ taskId: task ? task.id : null, convId: conv ? conv.id : null, docType: '催收方案', title: '分级催收方案', content: text });
+    return push(text, [docCard(doc, { summary: '可编辑的分级催收方案', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] })]);
+  }
+  if (kind === 'risk_assess') {
+    const task = body.taskId ? db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?').get(body.taskId, user.id) : null;
+    const facts = task ? parseJson(task.data, {}) : body;
+    return push(toolkit.riskAssess(facts), [noteCard('此处只提示不确定性，不给出具体胜诉率。')]);
+  }
+  if (kind === 'preservation_docs' || kind === 'extra_doc') {
+    const docKind = kind === 'preservation_docs' ? 'preservation' : String(body.docKind || 'preservation');
+    const makers = {
+      preservation: () => toolkit.genPreservation({ applicant: body.applicant || body.plaintiff, respondent: body.respondent || body.defendant, court: body.court, amount: body.amount, facts: body.facts }),
+      enforcement: () => toolkit.genEnforcement({ applicant: body.applicant, respondent: body.respondent, court: body.court, caseNo: body.caseNo, amount: body.amount }),
+      authorization: () => toolkit.genAuthorization({ principal: body.principal, agent: body.agent, scope: body.scope }),
+      address: () => toolkit.genAddressConfirm({ party: body.party, address: body.address, phone: body.phone }),
+      divorce: () => toolkit.genDivorceAgreement({ partyA: body.partyA, partyB: body.partyB, child: body.child, property: body.property }),
+      iou: () => toolkit.genLoanIou({ lender: body.lender, borrower: body.borrower, amount: body.amount, dueDate: body.dueDate }),
+      labor_contract: () => toolkit.genLaborContract({ employee: body.employee || body.name, company: body.company, position: body.position, salary: body.salary }),
+      evidence_list: () => toolkit.laborEvidenceList(),
+    };
+    const titles = { preservation: '财产保全申请书', enforcement: '强制执行申请书', authorization: '授权委托书', address: '送达地址确认书', divorce: '离婚协议书', iou: '借条', labor_contract: '劳动合同', evidence_list: '劳动争议证据清单' };
+    if (!makers[docKind]) return { error: '未知文书类型' };
+    const content = makers[docKind]();
+    const doc = draftDoc({ convId: conv ? conv.id : null, docType: titles[docKind], title: titles[docKind], content });
+    return push(`已生成《${titles[docKind]}》草稿，请核对主体、金额与事实后使用。`, [
+      docCard(doc, { summary: titles[docKind] + '草稿', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] }),
+    ]);
+  }
+  if (kind === 'filing_checklist') {
+    const cause = body.cause || toolkit.guessCause(body.facts || '');
+    const list = toolkit.filingChecklist(cause);
+    const missing = toolkit.missingEvidence(cause);
+    const court = toolkit.guessCourt({ city: body.city || user.city, amount: body.amount });
+    const text = `## 立案材料清单\n\n- 建议案由：${cause}\n- 建议管辖：${court.court}\n- 管辖说明：${court.basis}\n\n` + list.map((n, i) => `${i + 1}. ${n}`).join('\n') + '\n\n### 缺失提示\n' + missing.map((m) => `- ${m.name}：${m.hint}`).join('\n');
+    return push(text, [noteCard('线上立案仍为模拟提交，正式提交前须人工确认。')]);
+  }
+  if (kind === 'court_fee') {
+    const fee = toolkit.courtFee(body.amount);
+    const pre = toolkit.preservationFee(body.amount);
+    return push(`### 费用测算\n\n- 诉讼标的额：${legal.fmtMoney(fee.amount)} 元\n- 案件受理费约：${legal.fmtMoney(fee.fee)} 元\n- 财产保全申请费约：${legal.fmtMoney(pre.fee)} 元\n\n${fee.note}\n${pre.note}`, [noteCard('费用由规则计算，最终以法院核定为准。')]);
+  }
+  if (kind === 'evidence_catalog') {
+    const rows = db.prepare('SELECT name, kind, source FROM evidence WHERE user_id = ? ORDER BY created_at ASC LIMIT 200').all(user.id);
+    const files = db.prepare('SELECT name, text FROM files WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').all(user.id);
+    const items = [...rows, ...files.map((f) => ({ name: f.name, kind: toolkit.evidenceKind(f.name, f.text), source: '用户上传' }))];
+    const cat = toolkit.evidenceCatalog(items);
+    const doc = draftDoc({ convId: conv ? conv.id : null, docType: '证据目录', title: '证据目录', content: cat.markdown });
+    return push(cat.markdown, [docCard(doc, { summary: '按已提交材料生成的证据目录', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] })]);
+  }
+  if (kind === 'contract_extract') {
+    const text = String(body.contractText || body.text || '').trim();
+    if (text.length < 10) return { error: '请提供合同正文' };
+    const info = toolkit.contractExtract(text);
+    return push(`### 合同要素抽取\n\n- 甲方：${info.partyA || '未识别'}\n- 乙方：${info.partyB || '未识别'}\n- 金额：${info.amount || '未识别'}\n- 期限：${info.term || '未识别'}\n- 付款：${info.payment || '未识别'}\n- 违约金：${info.penalty || '未识别'}\n- 争议解决：${info.jurisdiction || '未识别'}\n- 生效：${info.effective || '未识别'}`, []);
+  }
+  if (kind === 'contract_draft') {
+    const content = toolkit.contractDraft(body);
+    const doc = draftDoc({ convId: conv ? conv.id : null, docType: '合同草稿', title: body.type || '合同草稿', content });
+    return push('已按规则模板生成合同草稿，请补充商务条款后审查。', [docCard(doc, { summary: '合同模板草稿', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] })]);
+  }
+  if (kind === 'contract_diff') {
+    const diff = toolkit.contractDiff(body.before || body.contractText, body.after || body.revised);
+    const text = diff.changed ? `共 ${diff.changed} 处差异：\n\n` + diff.rows.map((r) => `- 第 ${r.line} 行\n  - 原文：${r.before || '（空）'}\n  - 对照：${r.after || '（空）'}`).join('\n') : '两份文本逐行一致。';
+    return push(text, []);
+  }
+  if (kind === 'labor_tools') {
+    const doc = draftDoc({ convId: conv ? conv.id : null, docType: '证据清单', title: '劳动争议证据清单', content: toolkit.laborEvidenceList() });
+    return push(toolkit.laborEvidenceList(), [docCard(doc, { summary: '劳动争议常用证据', actions: [{ label: '预览', action: 'preview_doc', docId: doc.id }, { label: '下载 Word', action: 'download_doc', docId: doc.id }] })]);
+  }
+  if (kind === 'family_docs') {
+    return handleAction('extra_doc', user, { ...body, docKind: 'divorce' }, { review, manualReview, context });
+  }
+  if (kind === 'research_query') {
+    const q = String(body.question || body.query || '').trim();
+    const local = toolkit.researchLocal(q);
+    let kb = [];
+    try { kb = agents.kbSearch(user.id, q, 5); } catch (_) { kb = []; }
+    const text = `## 检索结果\n\n- 主题：${local.topic}\n- 结论要点：${local.conclusion}\n- 相关依据：\n${local.laws.map((l) => `  - ${l}`).join('\n')}\n\n${kb.length ? '### 知识库命中\n' + kb.map((h, i) => `${i + 1}. 《${h.name}》：${h.snippet}`).join('\n') : '知识库暂无匹配文件。'}\n\n> ${local.note}`;
+    return push(text, [noteCard('授权法规库与裁判文书库尚未接入，无法核验的内容不得作为定论。')]);
+  }
   if (kind === 'expert_review') {
-    const id = uid('exp_');
-    db.prepare('INSERT INTO expert_reviews (id, user_id, question, status, created_at) VALUES (?,?,?,?,?)').run(id, user.id, body.question || '', 'pending', now());
-    const msg = conv ? addMessage(conv.id, 'assistant', '已为您创建人工专家审核工单。我们将在 1 个工作日内安排 5 年以上法务/法律专家完成复核，并通过站内信/短信通知您查看审核意见。', { cards: [noteCard(`工单编号：${id}；当前状态：待分配专家；SLA：1 个工作日。`)] }) : null;
-    return { message: msg, reviewId: id };
+    if (!conv) return { error: '请从当前会话发起申请' };
+    const task = body.taskId && db.prepare('SELECT * FROM tasks WHERE id=? AND user_id=? AND conv_id=?').get(body.taskId, user.id, conv.id);
+    if (body.taskId && !task) return { error: '请核对当前任务' };
+    const data = task ? JSON.parse(task.data) : {};
+    const question = (task?.id || conv.id) + ' · 转真人律师 · ' + rules.mask(String(body.question || '主动申请').slice(0,300));
+    let id = data.reviewId && db.prepare("SELECT id FROM expert_reviews WHERE id=? AND user_id=? AND status='pending'").get(data.reviewId,user.id)?.id;
+    id ||= db.prepare("SELECT id FROM expert_reviews WHERE user_id=? AND question=? AND status='pending'").get(user.id, question)?.id;
+    if (!id) {
+      id = uid('exp_');
+      db.prepare('INSERT INTO expert_reviews (id, user_id, question, status, created_at) VALUES (?,?,?,?,?)').run(id, user.id, question, 'pending', now());
+      try { db.prepare('INSERT INTO notices (id, user_id, title, body, read, created_at) VALUES (?,?,?,?,?,?)').run(uid('ntc_'), user.id, '专家审核工单已创建', `工单编号：${id}；当前状态：待分配专家。`, 0, now()); } catch (_) {}
+    }
+    return { ...push('已登记待分配工单。分配后由人工接手，预计通过站内消息联系。当前仅模拟登记，尚未接单或联系。', [
+      noteCard('工单编号 ' + id + ' · 待分配')]), reviewId: id };
   }
 
   return { error: '未知动作：' + kind };
@@ -435,11 +577,11 @@ const agents = require('./agents')({
 
 /* ---------------- API v1（吾律式） ---------------- */
 const v1 = require('./v1')({
-  db, legal, buildDocx, extractDocxText, now, uid, sha256, parseJson, publicUser,
+  db, legal, buildDocx, extractDocxText, extractUploadText, zipStore, now, uid, sha256, parseJson, publicUser,
   createTask, createDoc, addEvidence, addMessage, convMessages, ensureConversation,
-  buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
+  LLM, buildCollectionResponse, buildContractResponse, buildLawyerLetterForm, buildFilingForm,
   buildNegotiationForm, buildLaborForm, buildConsultResponse, UPLOAD_DIR,
-  readJson, json, readBody, agents, quota,
+  readJson, json, readBody, agents, quota, toolkit,
 });
 
 /* ---------------- HTTP routing ---------------- */
@@ -475,7 +617,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { token, user: publicUser(user) });
       }
       if (pathname === '/api/plans' && method === 'GET') {
-        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ ...p, features: parseJson(p.features, []) }));
+        const rows = db.prepare('SELECT * FROM plans ORDER BY price ASC').all().map((p) => ({ ...p, features: parseJson(p.features, []).filter(item => !/责任险|保险/.test(item)) }));
         return json(res, 200, { plans: rows });
       }
       if (pathname === '/api/lawyers' && method === 'GET') {
@@ -500,7 +642,9 @@ const server = http.createServer(async (req, res) => {
       if (shareM && method === 'GET') {
         const s = db.prepare('SELECT * FROM shares WHERE id = ?').get(shareM[1]);
         if (!s) return json(res, 404, { error: '分享不存在' });
-        return json(res, 200, { share: { id: s.id, title: rules.mask(s.title), payload: rules.maskPayload(parseJson(s.payload, {})), createdAt: s.created_at } });
+        if (s.revoked) return json(res, 404, { error: '分享已撤销' });
+        if (s.expires_at && s.expires_at < now()) return json(res, 404, { error: '分享已过期' });
+        return json(res, 200, { share: { id: s.id, title: rules.mask(s.title), payload: rules.maskPayload(parseJson(s.payload, {})), createdAt: s.created_at, expiresAt: s.expires_at || '' } });
       }
 
       /* ---------- auth required ---------- */
@@ -527,10 +671,7 @@ const server = http.createServer(async (req, res) => {
         const ext = path.extname(name).toLowerCase().slice(0, 10);
         const fp = path.join(UPLOAD_DIR, id + ext);
         fs.writeFileSync(fp, buf);
-        let text = '';
-        if (ext === '.docx') text = extractDocxText(buf);
-        else if (['.txt', '.md', '.markdown', '.json', '.csv', '.html', '.htm'].includes(ext)) text = buf.toString('utf8').slice(0, 200000);
-        else if (ext === '.pdf') text = ''; // PDF 文本解析需接入 OCR/文档解析服务
+        const text = await extractUploadText(name, buf, mime, LLM);
         db.prepare('INSERT INTO files (id, user_id, name, mime, size, text, path, created_at) VALUES (?,?,?,?,?,?,?,?)').run(id, user.id, name, mime, buf.length, text, fp, now());
         return json(res, 200, { file: { id, name, size: buf.length, mime, hasText: text.length > 0, textPreview: text.slice(0, 200) } });
       }
@@ -802,6 +943,8 @@ const server = http.createServer(async (req, res) => {
     if (sharePage) {
       const s = db.prepare('SELECT * FROM shares WHERE id = ?').get(sharePage[1]);
       if (!s) { res.writeHead(404); return res.end('分享不存在'); }
+      if (s.revoked) { res.writeHead(404); return res.end('分享已撤销'); }
+      if (s.expires_at && s.expires_at < now()) { res.writeHead(404); return res.end('分享已过期'); }
       const data = rules.maskPayload(parseJson(s.payload, {}));
       const esc = (x) => String(x || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(rules.mask(s.title))} - 分享</title><style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f5f7fb;margin:0;color:#1f2937}.wrap{max-width:820px;margin:0 auto;padding:32px 16px}.card{background:#fff;border:1px solid #e5eaf2;border-radius:14px;padding:24px;margin-bottom:14px;box-shadow:0 2px 10px rgba(15,40,80,.04)}.role{font-size:12px;color:#6b7280;margin-bottom:8px}.content{white-space:pre-wrap;line-height:1.75;font-size:14px}h1{font-size:20px;color:#234B70}.tip{font-size:12px;color:#8a94a6;text-align:center;margin-top:24px}</style></head><body><div class="wrap"><h1>${esc(rules.mask(s.title))}</h1>${(data.messages || []).map((m) => `<div class="card"><div class="role">${m.role === 'user' ? '用户' : '智数 AI 律师'}</div><div class="content">${esc(m.content)}</div></div>`).join('')}<div class="tip">内容由 AI 生成，仅供参考，不构成正式法律意见 · 智数 AI 律师</div></div></body></html>`;
@@ -830,5 +973,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`[智数 AI 律师] http://localhost:${PORT}`);
-  console.log(`[模型网关] ${LLM.enabled() ? `已配置 ${LLM.base} · 小模型=${LLM.smallModel} · 主模型=${LLM.mainModel} · 推理模型=${LLM.reasoningModel}` : '未配置 API Key，使用内置规则引擎兜底（配置后自动启用多 Agent 协作与深度思考）'}`);
+  console.log(`[模型网关] ${LLM.describe ? LLM.describe() : (LLM.enabled() ? `已配置 ${LLM.base} · 小模型=${LLM.smallModel} · 主模型=${LLM.mainModel} · 推理模型=${LLM.reasoningModel}` : '未配置 API Key，使用内置规则引擎兜底（配置后自动启用多 Agent 协作与深度思考）')}`);
 });

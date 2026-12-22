@@ -221,8 +221,16 @@ function disclosureIssues(text) {
   }
   return issues;
 }
+function stripHiddenMarks(text) {
+  return String(text ?? '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/[\[【]\s*AI\s*生成内容标识\s*[\]】]/g, '')
+    .replace(/[\[【]?隐式元数据[^\n\]]*\]?[】]?/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 function safeText(text) {
-  const clean = mask(text);
+  const clean = mask(stripHiddenMarks(text));
   return disclosureIssues(clean).length ? clean.trimEnd() + '\n\n> ' + DISCLAIMER + '。' : clean;
 }
 
@@ -333,5 +341,5 @@ function reviewText(draft, baseText, source) {
 
 module.exports = {
   yuan, RULES, DISCLAIMER, MANUAL_DRAFT, promptFor, confirmationIssue, checkAction, acceptsRoute, needsReview, negotiationIssues, negotiationFieldIssues,
-  mask, maskPayload, disclosureIssues, safeText, reviewFacts, factDiff, factsMatch, reviewText,
+  mask, maskPayload, disclosureIssues, safeText, stripHiddenMarks, reviewFacts, factDiff, factsMatch, reviewText,
 };

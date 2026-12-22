@@ -104,6 +104,12 @@ test('R-012 分别检测 AI 标识和免责声明，补齐后不重复', () => {
   const clean = rules.safeText('仅供参考');
   assert.deepEqual(rules.disclosureIssues(clean), []);
   assert.equal(rules.safeText(clean), clean);
+  const stripped = rules.safeText('[隐式元数据标识：任务类型=测算结果说明]\n\n补偿金 45,000.00 元');
+  assert.doesNotMatch(stripped, /隐式元数据/);
+  assert.match(stripped, /45,000\.00/);
+  const marked = rules.safeText('【AI 生成内容标识】\n\n补偿金 45,000.00 元');
+  assert.doesNotMatch(marked, /AI\s*生成内容标识/);
+  assert.match(marked, /45,000\.00/);
 });
 test('R-013 手机、身份证、银行卡脱敏，已脱敏内容通过', () => {
   for (const value of ['13812345678', '+8613812345678', '１３８１２３４５６７８', '11010519491231002X', '6222021234567890', '6222 0200 0000 0000 123']) {

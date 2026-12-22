@@ -12,10 +12,11 @@ const code = ref('');
 const sending = ref(false);
 const submitting = ref(false);
 const countdown = ref(0);
+const agreed = ref(false);
 let timer = null;
 
 watch(() => user.loginOpen, (v) => {
-  if (v) { phone.value = ''; code.value = ''; submitting.value = false; }
+  if (v) { phone.value = ''; code.value = ''; submitting.value = false; agreed.value = false; }
 });
 
 async function sendCode() {
@@ -34,6 +35,7 @@ async function sendCode() {
 async function submit() {
   if (!/^1\d{10}$/.test(phone.value.trim())) return ui.toast('请输入正确的 11 位手机号', 'err');
   if (!code.value.trim()) return ui.toast('请输入验证码', 'err');
+  if (!agreed.value) return ui.toast('请先阅读并同意用户协议与隐私政策', 'err');
   submitting.value = true;
   try {
     await user.login(phone.value.trim(), code.value.trim());
@@ -66,7 +68,10 @@ async function submit() {
         </button>
       </div>
       <button class="login-btn" :disabled="submitting" @click="submit">{{ submitting ? '登录中…' : '登录' }}</button>
-      <div class="login-foot">登录即表示您同意我们的 <a href="#/settings">服务条款</a> 和 <a href="#/settings">隐私政策</a></div>
+      <label class="login-foot" style="display: flex; gap: 8px; align-items: flex-start; text-align: left">
+        <input v-model="agreed" type="checkbox" style="margin-top: 3px" />
+        <span>我已阅读并同意 <a href="/legal/terms" target="_blank">用户协议</a>、<a href="/legal/privacy" target="_blank">隐私政策</a> 和 <a href="/legal/service" target="_blank">服务协议</a></span>
+      </label>
     </div>
   </div>
 </template>

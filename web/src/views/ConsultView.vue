@@ -140,7 +140,7 @@ async function submitBooking() {
             <div v-for="l in lawyers" :key="l.id" class="lawyer-row">
               <div class="lawyer-avatar">{{ l.name.slice(0, 1) }}</div>
               <div class="lawyer-main">
-                <div class="nm">{{ l.name }} <small>执业 {{ l.years }} 年</small><span v-if="l.verified" class="tag ok">执业证已核验</span></div>
+                <div class="nm"><router-link :to="'/consult-lawyer/' + l.id">{{ l.name }}</router-link> <small>执业 {{ l.years }} 年</small><span v-if="l.verified" class="tag ok">执业证已核验</span></div>
                 <div class="firm">{{ l.firm }} · {{ l.region }}</div>
                 <div class="tags"><span v-for="s in l.specialties" :key="s" class="tag ok">{{ s }}</span></div>
                 <div class="bio">{{ l.bio }}</div>

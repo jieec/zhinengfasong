@@ -49,6 +49,16 @@ function parseAmountToken(num, unit) {
   if (!isFinite(v)) return null;
   return unit === '万' ? Math.round(v * 10000 * 100) / 100 : v;
 }
+function completeAmounts({ total, paid, unpaid }) {
+  if (total === '') total = null;
+  if (paid === '') paid = null;
+  if (unpaid === '') unpaid = null;
+  if (paid == null && total != null && unpaid != null && total >= unpaid) paid = Math.round((total - unpaid) * 100) / 100;
+  if (total == null && paid != null && unpaid != null) total = Math.round((paid + unpaid) * 100) / 100;
+  if (unpaid == null && total != null && paid != null && total >= paid) unpaid = Math.round((total - paid) * 100) / 100;
+  return { total: total ?? '', paid: paid ?? '', unpaid: unpaid ?? '' };
+}
+
 function parseAmounts(text, { labelled = false } = {}) {
   const t = String(text || '').normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?!\d))/g, '').replace(/\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?/g, '');
   const UNIT = '(\\d+(?:\\.\\d+)?)\\s*(万|元|块)?';
@@ -65,10 +75,7 @@ function parseAmounts(text, { labelled = false } = {}) {
     total = read('发票总额|合同总额|合同金额|总金额|总额|标的额|货款总额|总价|价款|应付总额|合同|发票');
     paid = read('已付|已支付|已还|已结|已付款|已偿还|付了|支付了');
     unpaid = read('尚欠|还欠|拖欠|欠款|未付|未还|剩余|尾款');
-    if (paid == null && total != null && unpaid != null && total >= unpaid) paid = Math.round((total - unpaid) * 100) / 100;
-    if (total == null && paid != null && unpaid != null) total = Math.round((paid + unpaid) * 100) / 100;
-    if (unpaid == null && total != null && paid != null && total >= paid) unpaid = Math.round((total - paid) * 100) / 100;
-    return { total: total ?? '', paid: paid ?? '', unpaid: unpaid ?? '' };
+    return completeAmounts({ total, paid, unpaid });
   }
   if (total == null && paid == null && unpaid == null) {
     // fallback: first two amounts
@@ -118,16 +125,25 @@ function detectIntent(text, files = []) {
   if (/立案|起诉状|起诉|诉讼材料|打官司|网上立案/.test(t)) return 'filing';
   if (/谈判|电话沟通|通话分析|催收电话|沟通策略|谈判策略/.test(t)) return 'negotiation';
   if (/催款|欠款|拖欠|追缴|货款|老赖|讨债|要账|欠钱|借款不还|逾期未付|不付货款|不付款/.test(t)) return 'collection';
-  if (/劳动|裁员|补偿金|欠薪|工伤|试用期|竞业|N\+1|2N|仲裁申请书/.test(t)) return 'labor';
+  if (/劳动|裁员|补偿金|欠薪|工伤|试用期|竞业|N\+1|2N|仲裁申请书|加班费|年休假/.test(t)) return 'labor';
   if (/离婚|婚姻|抚养|继承|彩礼|财产分割/.test(t)) return 'family';
   return 'consult';
 }
 
 /* ---------------- 智能催款 ---------------- */
+function causeText(f) {
+  if (!f.debtCause || f.debtCause === '待补充') return '';
+  return '欠款成因：' + (f.debtCause === '其他' ? f.debtCauseOther : f.debtCause);
+}
+function salutation(f) {
+  return f.debtorType === '个人' ? '您' : f.debtorType === '企业·公司' ? '贵司' : '贵方';
+}
 function collectionFacts(text, files = [], overrides = {}) {
   const a = parseAmounts(text);
   const today = new Date();
   const facts = {
+    collectionHistory: overrides.collectionHistory, debtCause: overrides.debtCause, debtCauseOther: overrides.debtCauseOther,
+    debtorType: overrides.debtorType, paymentAgreement: overrides.paymentAgreement,
     creditor: overrides.creditor || '',
     debtor: overrides.debtor || extractDebtor(text) || '欠款方（待确认）',
     total: overrides.total != null ? Number(overrides.total) : a.total,
@@ -151,7 +167,7 @@ function collectionFacts(text, files = [], overrides = {}) {
   if (!facts.total) facts.total = Math.round((facts.unpaid + facts.paid) * 100) / 100;
   facts.overdueDays = 0;
   facts.interest = 0;
-  if (facts.dueDate) {
+  if (facts.dueDate && facts.paymentAgreement !== '没有书面约定') {
     const due = new Date(facts.dueDate + 'T00:00:00');
     if (!isNaN(due.getTime()) && due < today) {
       facts.overdueDays = Math.floor((today - due) / 86400000);
@@ -191,22 +207,23 @@ function genCollectionLetter(f, opts = {}) {
     `## 催 款 函`,
     ``,
     `${f.debtor}：`,
+    `收件地址：${f.address || "________"}`,
     ``,
-    `　　关于贵司拖欠我司货款事宜，现函告如下：`,
+    `　　关于${salutation(f)}拖欠我方款项事宜，现函告如下：`,
     ``,
-    `　　一、根据双方签订的《购销合同》${f.contractNo ? '（合同编号：' + f.contractNo + '）' : ''}及我司开具的发票、送货单、对账单等材料，贵司应向我司支付货款共计人民币 ${fmtMoney(f.total)} 元（${toChineseAmount(f.total)}）。截至本函发出之日，贵司已支付人民币 ${fmtMoney(f.paid)} 元，尚欠人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）未付。`,
+    `　　一、${causeText(f) ? causeText(f) + '。' : ''}${f.contractNo ? '合同编号：' + f.contractNo + '。' : ''}${salutation(f)}应向我方支付款项共计人民币 ${fmtMoney(f.total)} 元（${toChineseAmount(f.total)}）。截至本函发出之日，${salutation(f)}已支付人民币 ${fmtMoney(f.paid)} 元，尚欠人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）未付。`,
     ``,
-    f.dueDate ? `　　二、按照合同约定，贵司应于 ${f.dueDate || '约定期限内'} 前付清全部款项。${f.overdueDays > 0 ? `截至目前，贵司已逾期 ${f.overdueDays} 天，已构成违约。` : '请按期履行付款义务。'}` : '　　二、付款日期待确认。',
+    f.dueDate ? `　　二、根据现有付款信息，${salutation(f)}应于 ${f.dueDate || '约定期限内'} 前付清全部款项。${f.overdueDays > 0 ? `截至目前，${salutation(f)}已逾期 ${f.overdueDays} 天，已构成违约。` : '请按期履行付款义务。'}` : '　　二、付款日期待确认。',
     ``,
-    !f.dueDate || !f.overdueDays ? '　　三、请核对本金并支付至以下账户：' : `　　三、请贵司于收到本函之日起 7 日内，将上述欠款及逾期利息（暂计至本函发出之日为人民币 ${fmtMoney(f.interest)} 元${f.penalty ? `，违约金暂计人民币 ${fmtMoney(f.penalty)} 元` : ''}，此后按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止）支付至以下账户：`,
+    !f.dueDate || !f.overdueDays ? '　　三、请核对本金并支付至以下账户：' : `　　三、请${salutation(f)}于收到本函之日起 7 日内，将上述欠款及逾期利息（暂计至本函发出之日为人民币 ${fmtMoney(f.interest)} 元${f.penalty ? `，违约金暂计人民币 ${fmtMoney(f.penalty)} 元` : ''}，此后按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止）支付至以下账户：`,
     ``,
     `　　户名：${f.creditor}`,
-    `　　开户行：${f.account}`,
-    `　　备注：请注明 ${f.contractNo || ''}“货款”`,
+    `　　收款账户：${f.account || '________'}`,
+    `　　备注：请注明 ${f.contractNo || ''}“款项”`,
     ``,
-    `　　四、如贵司逾期仍不履行付款义务，我司将依法采取包括但不限于委托律师发送律师函、申请财产保全、向人民法院提起诉讼、申请强制执行等法律措施，由此产生的诉讼费、保全费、保全保险费、律师费、差旅费等实现债权的费用将由贵司承担。`,
+    `　　四、如${salutation(f)}逾期仍不履行付款义务，我方将依法采取包括但不限于委托律师发送律师函、申请财产保全、向人民法院提起诉讼、申请强制执行等法律措施，由此产生的诉讼费、保全费、律师费、差旅费等实现债权的费用将由${salutation(f)}承担。`,
     ``,
-    `　　望贵司审慎对待，及时履行付款义务，以免讼累。`,
+    `　　望${salutation(f)}审慎对待，及时履行付款义务，以免讼累。`,
     ``,
     `　　特此函告。`,
     ``,
@@ -215,12 +232,7 @@ function genCollectionLetter(f, opts = {}) {
     `年    月    日`,
     ``,
     `---`,
-    `附：证据材料清单`,
-    `1. 《购销合同》${f.contractNo ? '（合同编号：' + f.contractNo + '）' : ''}；`,
-    `2. 增值税发票；`,
-    `3. 送货单/签收单；`,
-    `4. 银行转账流水；`,
-    `5. 对账单及催收沟通记录。`,
+    `附：请按实际情况核对债权凭证、付款流水及沟通记录。`,
     ``,
     `（本函由 AI 辅助生成，发送前请由公司法务或合作律师核对事实、金额与主体信息。）`,
   ].join('\n');
@@ -236,22 +248,23 @@ function genLawyerLetter(f, opts = {}) {
     `编号：律函字〔${new Date().getFullYear()}〕第 ${String(Math.floor(Math.random() * 900) + 100)} 号`,
     ``,
     `${f.debtor}：`,
+    `收件地址：${f.address || "________"}`,
     ``,
-    `　　${firm}接受${f.creditor}（以下简称“委托人”）的委托，指派${lawyer}（执业证号：${license}）就贵司拖欠委托人货款一事，根据《中华人民共和国民法典》《中华人民共和国民事诉讼法》及相关法律规定，特向贵司致函如下：`,
+    `　　${firm}接受${f.creditor}（以下简称“委托人”）的委托，指派${lawyer}（执业证号：${license}）就${salutation(f)}拖欠委托人款项一事，根据《中华人民共和国民法典》《中华人民共和国民事诉讼法》及相关法律规定，特向${salutation(f)}致函如下：`,
     ``,
     `　　一、基本事实`,
-    `　　委托人与贵司于合作期间签订《购销合同》${f.contractNo ? '（编号：' + f.contractNo + '）' : ''}，约定由委托人向贵司供应货物，贵司应按期支付货款。委托人已按约履行全部供货义务，并开具相应发票、交付送货单及对账单。经双方对账确认，贵司尚欠委托人货款人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）。`,
+    `　　${causeText(f) ? causeText(f) + '。' : ''}${f.contractNo ? '合同编号：' + f.contractNo + '。' : ''}根据委托人提供的材料，${salutation(f)}尚欠委托人人民币 ${fmtMoney(f.unpaid)} 元（${toChineseAmount(f.unpaid)}）。`,
     ``,
     `　　二、法律分析`,
-    `　　根据《中华人民共和国民法典》第五百零九条、第五百七十七条、第五百七十九条及第六百二十六条之规定，当事人应当按照约定全面履行自己的义务；一方未支付价款、报酬、租金、利息，或者不履行其他金钱债务的，对方可以请求其支付。贵司无正当理由拖欠货款的行为已构成违约，依法应承担继续履行、赔偿损失等违约责任。`,
+    `　　请核对债权凭证、付款约定及履行记录。如对上述事实存在异议，请及时提供依据。`,
     ``,
     `　　三、函告事项`,
-    !f.dueDate || !f.overdueDays ? `　　1. 请核对本金人民币 ${fmtMoney(f.unpaid)} 元，付款日期：${f.dueDate || '待确认'}。` : `　　1. 请贵司于收到本函之日起 7 日内，向委托人支付所欠货款人民币 ${fmtMoney(f.unpaid)} 元及逾期付款利息（暂计人民币 ${fmtMoney(f.interest)} 元，此后按一年期 LPR 计算至实际清偿之日止）；`,
-    `　　2. 付款账户：户名 ${f.creditor}，开户行 ${f.account}；`,
-    `　　3. 如贵司逾期仍不履行，本所将根据委托人授权，依法向人民法院提起诉讼并申请财产保全，届时贵司除应支付上述款项外，还需承担诉讼费、保全费、保全保险费、律师费、差旅费等全部实现债权的费用，并可能因未履行生效判决被纳入失信被执行人名单、限制高消费，对贵司经营及信用造成不利影响。`,
+    !f.dueDate || !f.overdueDays ? `　　1. 请核对本金人民币 ${fmtMoney(f.unpaid)} 元，付款日期：${f.dueDate || '待确认'}。` : `　　1. 请${salutation(f)}于收到本函之日起 7 日内，向委托人支付所欠款项人民币 ${fmtMoney(f.unpaid)} 元及逾期付款利息（暂计人民币 ${fmtMoney(f.interest)} 元，此后按一年期 LPR 计算至实际清偿之日止）；`,
+    `　　2. 付款账户：户名 ${f.creditor}，收款账户 ${f.account || '________'}；`,
+    `　　3. 如${salutation(f)}逾期仍不履行，本所将根据委托人授权，依法向人民法院提起诉讼并申请财产保全，届时${salutation(f)}除应支付上述款项外，还需承担诉讼费、保全费、律师费、差旅费等全部实现债权的费用，并可能因未履行生效判决被纳入失信被执行人名单、限制高消费，对${salutation(f)}经营及信用造成不利影响。`,
     ``,
     `　　四、声明`,
-    `　　本函不构成对委托人任何权利的放弃或限制。如贵司对本函所述事实有异议，请于收到本函后 3 日内与本所联系并提供书面材料。`,
+    `　　本函不构成对委托人任何权利的放弃或限制。如${salutation(f)}对本函所述事实有异议，请于收到本函后 3 日内与本所联系并提供书面材料。`,
     ``,
     `　　特此函告。`,
     ``,
@@ -279,9 +292,9 @@ function genComplaint(data) {
     `案由：${data.cause || '买卖合同纠纷'}`,
     ``,
     `诉讼请求：`,
-    `1. 判令被告向原告支付${data.claimSubject || '货款'}人民币 ${fmtMoney(amount)} 元（${toChineseAmount(amount)}）；`,
-    data.dueDate ? `2. 判令被告向原告支付逾期付款利息（以 ${fmtMoney(amount)} 元为基数，自 ${data.dueDate || '应付款之日'} 起，按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止，暂计至起诉之日为人民币 ${fmtMoney(data.interest || 0)} 元）；` : '2. 应付款日期待确认，暂不主张具体逾期费用。',
-    `3. 判令被告承担本案诉讼费、保全费、保全保险费及原告为实现债权支出的律师费；`,
+    `1. 判令被告向原告支付${data.claimSubject || '欠款'}人民币 ${fmtMoney(amount)} 元（${toChineseAmount(amount)}）；`,
+    data.principalOnly || data.paymentAgreement === '没有书面约定' ? '2. 利息起算需另行确认，暂不主张具体逾期费用。' : data.dueDate ? `2. 判令被告向原告支付逾期付款利息（以 ${fmtMoney(amount)} 元为基数，自 ${data.dueDate || '应付款之日'} 起，按全国银行间同业拆借中心公布的一年期贷款市场报价利率（LPR）计算至实际清偿之日止，暂计至起诉之日为人民币 ${fmtMoney(data.interest || 0)} 元）；` : '2. 应付款日期待确认，暂不主张具体逾期费用。',
+    `3. 判令被告承担本案诉讼费、保全费及原告为实现债权支出的律师费；`,
     `4. 本案诉讼费用由被告承担。`,
     ``,
     `事实与理由：`,
@@ -366,17 +379,27 @@ function contractClauseQA(clause, question, stance = '甲方') {
 }
 
 function genArbitration(data) {
+  const claims = [];
+  if (Number(data.unpaidSalary) > 0) claims.push(`请求裁决被申请人支付拖欠工资人民币 ${fmtMoney(data.unpaidSalary)} 元；`);
+  if (Number(data.compensation) > 0) claims.push(`请求裁决被申请人支付${data.compType || '经济补偿金'}人民币 ${fmtMoney(data.compensation)} 元；`);
+  if (Number(data.other) > 0) claims.push(`请求裁决被申请人支付未休年休假工资、加班费等共计人民币 ${fmtMoney(data.other)} 元；`);
+  if (!claims.length) claims.push(`请求裁决被申请人支付${data.compType || '经济补偿金'}人民币 ${fmtMoney(data.compensation || 0)} 元；`);
+  claims.push('本案仲裁费用由被申请人承担。');
+  const applicantBits = [
+    data.name || '待填写',
+    data.gender ? `性别：${data.gender}` : '',
+    data.idNo ? `身份证号：${data.idNo}` : '',
+    data.address ? `住址：${data.address}` : '',
+    data.phone ? `联系电话：${data.phone}` : '',
+  ].filter(Boolean);
   return [
     `## 劳动仲裁申请书`,
     ``,
-    `申请人：${data.name || '待填写'}，性别：${data.gender || '—'}，身份证号：${data.idNo || '待填写'}，住址：${data.address || '待填写'}，联系电话：${data.phone || '待填写'}。`,
-    `被申请人：${data.company || '待填写公司'}，住所地：${data.companyAddr || '待填写'}，法定代表人：${data.legalRep || '待填写'}，联系电话：${data.companyPhone || '待填写'}。`,
+    `申请人：${applicantBits.join('，')}。`,
+    `被申请人：${data.company || '待填写公司'}${data.companyAddr ? '，住所地：' + data.companyAddr : ''}${data.legalRep ? '，法定代表人：' + data.legalRep : ''}${data.companyPhone ? '，联系电话：' + data.companyPhone : ''}。`,
     ``,
     `仲裁请求：`,
-    `1. 请求裁决被申请人支付拖欠工资人民币 ${fmtMoney(data.unpaidSalary || 0)} 元；`,
-    `2. 请求裁决被申请人支付${data.compType || '经济补偿金'}人民币 ${fmtMoney(data.compensation || 0)} 元；`,
-    `3. 请求裁决被申请人支付未休年休假工资、加班费等共计人民币 ${fmtMoney(data.other || 0)} 元；`,
-    `4. 本案仲裁费用由被申请人承担。`,
+    ...claims.map((c, i) => `${i + 1}. ${c}`),
     ``,
     `事实与理由：`,
     `　　申请人于 ${data.startDate || '待填写'} 入职被申请人处，担任 ${data.position || '待填写'} 岗位，月工资 ${fmtMoney(data.salary || 0)} 元。${data.reason || '被申请人无故拖欠工资/违法解除劳动合同，严重侵害申请人合法权益。'} 依据《中华人民共和国劳动合同法》第三十条、第四十七条、第八十七条及《中华人民共和国劳动争议调解仲裁法》第二条、第二十七条之规定，特向贵委申请仲裁，请依法裁决。`,
@@ -674,21 +697,23 @@ function consultAnswer(text, files = []) {
     steps: ['梳理事件经过、关键时间节点与涉及主体；', '收集合同、付款、沟通记录等证据；', '评估协商、投诉、仲裁、诉讼的可行性与成本；', '必要时咨询专业律师或申请法律援助。'],
     risk: '本回答由 AI 生成，仅供参考，不构成正式法律意见；涉及重大权益请咨询执业律师。',
   };
-  const lines = [];
-  lines.push(`## ${topic.title} · 法律分析`);
-  lines.push('');
-  lines.push(`**结论**：${topic.conclusion}`);
-  lines.push('');
-  lines.push(`### 法律依据`);
-  topic.laws.forEach((l, i) => lines.push(`${i + 1}. ${l}`));
-  lines.push('');
-  lines.push(`### 操作步骤`);
-  topic.steps.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
-  lines.push('');
-  lines.push(`### 风险提示`);
-  lines.push(topic.risk);
-  if (files.length) lines.push('', `已参考您上传的材料：${files.map((f) => f.name).join('、')}。如需进一步分析，可上传合同、凭证或聊天记录。`);
-  lines.push('', `> 内容由 AI 生成，仅供参考，不构成正式法律意见；重要事项建议咨询专业律师或发起人工专家审核。`);
+  // 内置释义仅对应下列条文。不能把未检索过的判例写成已核验的裁判。
+  const civilCode = 'https://www.samr.gov.cn/zw/zfxxgk/fdzdgknr/bgt/art/2023/art_60fb3863b7364b759123a42d1df568ca.html';
+  const provision = [
+    [/民法典.{0,8}(?:第五百七十七条|577条)|什么是违约责任/, '第五百七十七条', '合同义务没有履行或履行与约定不符时，违约方可能需要继续履行、补救或赔偿损失。'],
+    [/民法典.{0,8}(?:第五百八十五条|585条)|什么是违约金|违约金是什么/, '第五百八十五条', '违约金是当事人约定在违约时支付的款项。适用时还要核对具体条款、违约情况和损失。'],
+    [/民法典.{0,8}(?:第五百零九条|509条)|什么是欠款催告|催告是什么/, '第五百零九条', '合同双方应按约履行义务。欠款催告是债权人向欠款人明确提出履行付款义务的要求。'],
+  ].find(([re]) => re.test(t));
+  if (provision) return ['**结论** ' + provision[2], '**依据** [《民法典》' + provision[1] + '](' + civilCode + ')',
+    '**适用提示** 需结合约定、履行期限和证据判断。', '**下一步建议** 对照条文核查合同与履行记录。'].join('\\n\\n');
+  const cases = /类案|判例|案例/.test(t);
+  const lines = [
+    '**结论** ' + (cases ? '当前未检索到经核实的具体裁判，以下为类案比对方向。' : '') + topic.conclusion,
+    '**依据** ' + topic.laws.join('、'),
+    '**适用提示** ' + (cases ? '应逐项比对法律关系、证据、裁判时间和争点。' : '') + topic.risk,
+    '**下一步建议** ' + topic.steps.join(''),
+  ];
+  if (files.length) lines.push('关联材料 ' + files.map(f => f.name).join('、'));
   return lines.join('\n');
 }
 
@@ -708,7 +733,7 @@ function laborCalc(salary, years, mode = 'N') {
 }
 
 module.exports = {
-  LPR, toChineseAmount, fmtMoney, dateStr, validDate, parseAmounts, extractDebtor, extractDueDate,
+  LPR, causeText, salutation, toChineseAmount, fmtMoney, dateStr, validDate, completeAmounts, parseAmounts, extractDebtor, extractDueDate,
   detectIntent, collectionFacts, collectionSummary, genCollectionLetter, genLawyerLetter,
   genComplaint, genEvidenceList, genArbitration, contractReview, contractClauseQA, negotiationStrategy,
   analyzeTranscript, consultAnswer, laborCalc, LEGAL_TOPICS,

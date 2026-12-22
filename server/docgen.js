@@ -182,4 +182,4 @@ function extractDocxText(buf) {
   }
 }
 
-module.exports = { buildDocx, extractDocxText };
+module.exports = { buildDocx, extractDocxText, unzipEntries, zipStore };

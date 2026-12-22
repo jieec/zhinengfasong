@@ -13,6 +13,8 @@ const parentId = ref('');
 const loading = ref(true);
 const fileInput = ref(null);
 const preview = ref(null);
+const query = ref('');
+const hits = ref([]);
 let dragItem = null;
 
 const flatFolders = computed(() => {
@@ -61,6 +63,11 @@ async function openItem(item) {
   if (item.kind === 'folder') return openFolder(item.id);
   try { const r = await api.get('/knowledge/items/' + item.id + '/content'); preview.value = r; } catch (e) { ui.toast(e.message, 'err'); }
 }
+async function search() {
+  if (!query.value.trim()) { hits.value = []; return; }
+  try { const r = await api.get('/knowledge/search', { q: query.value.trim() }); hits.value = r.hits || []; }
+  catch (e) { ui.toast(e.message, 'err'); }
+}
 function dragStart(item) { dragItem = item; }
 async function dropOn(folder) {
   if (!dragItem || dragItem.id === folder.id) return;
@@ -73,7 +80,7 @@ async function dropOn(folder) {
     <template #actions>
       <button class="btn outline" @click="newFolder"><Icon name="plus" :size="14" /> 新建文件夹</button>
       <button class="btn primary" style="margin-left: 8px" @click="pick"><Icon name="up" :size="14" /> 上传文件</button>
-      <input ref="fileInput" type="file" multiple accept=".docx,.doc,.txt,.md,.pdf,.png,.jpg,.jpeg" style="display: none" @change="onFiles" />
+      <input ref="fileInput" type="file" multiple accept=".docx,.doc,.txt,.md,.pdf,.xlsx,.png,.jpg,.jpeg,.webp" style="display: none" @change="onFiles" />
     </template>
     <div style="display: flex; gap: 16px; align-items: flex-start">
       <aside class="filter-panel" style="width: 230px">
@@ -83,7 +90,12 @@ async function dropOn(folder) {
              @click="openFolder(f.id)" @dragover.prevent @drop="dropOn(f)">
           <Icon name="file" :size="14" /><span class="t">{{ f.name }}</span>
         </div>
-        <div style="font-size: 11.5px; color: #9aa7b4; margin-top: 12px; line-height: 1.6">支持 .docx / .txt / .md 文本解析；可拖拽条目到文件夹归类。</div>
+        <div style="font-size: 11.5px; color: #9aa7b4; margin-top: 12px; line-height: 1.6">支持 Word / Excel / PDF / 图片 / 文本解析；可拖拽条目到文件夹归类。</div>
+        <div style="margin-top: 12px; display: flex; gap: 6px">
+          <input v-model="query" placeholder="检索知识库" style="flex: 1; height: 32px; border: 1px solid #e2ecea; border-radius: 8px; padding: 0 8px" @keyup.enter="search" />
+          <button class="btn outline sm" @click="search">检索</button>
+        </div>
+        <div v-for="h in hits" :key="h.name + h.snippet" style="font-size: 12px; color: #5b6b7a; margin-top: 8px; line-height: 1.5"><b>{{ h.name }}</b>：{{ h.snippet }}</div>
       </aside>
       <div class="panel" style="flex: 1; overflow: hidden">
         <div class="panel-pad" style="border-bottom: 1px solid #f2f6f5; display: flex; align-items: center; justify-content: space-between">
@@ -120,7 +132,7 @@ async function dropOn(folder) {
     <div v-if="preview" class="drawer-mask" @click.self="preview = null">
       <div class="drawer">
         <div class="drawer-head"><div><h3>{{ preview.name }}</h3><div style="font-size: 11.5px; color: #8a97a5">{{ preview.size }} 字节</div></div><button class="icon-btn" @click="preview = null"><Icon name="close" :size="18" /></button></div>
-        <div class="drawer-body"><div class="doc-paper" style="white-space: pre-wrap; font-size: 13.5px; line-height: 1.8">{{ preview.content || '该文件暂无可解析文本（PDF/图片需接入 OCR 服务）。' }}</div></div>
+        <div class="drawer-body"><div class="doc-paper" style="white-space: pre-wrap; font-size: 13.5px; line-height: 1.8">{{ preview.content || '该文件暂无可解析文本。扫描件 PDF 若无法抽出文字，请改传图片以便识别。' }}</div></div>
         <div class="drawer-foot"><button class="btn ghost" @click="preview = null">关闭</button></div>
       </div>
     </div>
