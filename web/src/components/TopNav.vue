@@ -5,6 +5,9 @@ import { useUserStore } from '../stores/user';
 import { useChatStore } from '../stores/chat';
 import Icon from './Icon.vue';
 
+import RecruitModal from './RecruitModal.vue';
+
+const recruiting = ref(false);
 const route = useRoute();
 const router = useRouter();
 const user = useUserStore();
@@ -47,7 +50,7 @@ async function logout() {
       <router-link v-if="isConsult" to="/consult-lawyer/history" class="top-btn outline"><Icon name="clock" :size="14" /> 我的咨询</router-link>
       <router-link to="/tools" class="top-link">法律工具</router-link>
       <router-link v-if="user.user" to="/notices" class="top-link">通知</router-link>
-      <router-link to="/lawyer" class="top-link"><Icon name="briefcase" :size="16" />律师招募</router-link>
+      <button class="top-link recruit-link" title="律师招募" aria-haspopup="dialog" @click="recruiting = true"><Icon name="briefcase" :size="16" /><span>律师招募</span></button>
       <template v-if="user.user">
         <div style="position: relative">
           <button class="user-chip" @click="onUserClick">
@@ -66,6 +69,7 @@ async function logout() {
       <button v-else class="top-btn" @click="user.requireLogin()">登录</button>
     </div>
   </header>
+  <RecruitModal v-if="recruiting" @close="recruiting = false" />
 </template>
 
 <style scoped>

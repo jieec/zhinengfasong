@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router';
 
 const routes = [
+  { path: '/replay/:id', name: 'replay', component: () => import('../views/ReplayView.vue'), meta: { title: '演示回放 | 智数' } },
   { path: '/', redirect: '/chat' },
   { path: '/chat/:id?', name: 'chat', component: () => import('../views/ChatView.vue'), meta: { title: '智数-AI律师 | 真实任务一站交付' } },
   { path: '/consult-lawyer', name: 'consult', component: () => import('../views/ConsultView.vue'), meta: { title: '咨询真人律师 | 智数' } },
