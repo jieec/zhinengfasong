@@ -37,10 +37,10 @@ node server/server.js
 
 访问 [本地工作台](http://localhost:8787/chat)。演示可使用虚构手机号 `13800000002` 和验证码 `123456`。服务启动时按需创建本地数据库。普通启动读取进程环境变量，环境未配置模型时走规则。仅在本地演示环境使用演示登录，按 Ctrl+C 停服。
 
-若要走真实模型，请参考已跟踪的 `.env.example`，在本机私有环境或本地 `.env` 配置凭据。保留已有配置，不覆盖、不提交、不发给他人。使用本地文件时运行以下命令。
+若要走真实模型，请在后端运行环境或本地 `.env.local` 中设置 `LLM_API_KEY`。仓库里的 `.env` 仅包含默认配置，密钥留空。使用本地文件时运行以下命令。
 
 ```powershell
-node --env-file=.env server/server.js
+node --env-file=.env.local server/server.js
 ```
 
 直接启动可用随仓库提供的前端。要重新构建，在根目录运行以下命令。
@@ -289,8 +289,8 @@ node server/test-rules.js
 node server/test-agents.js
 node server/test-llm.js
 node server/test-workflow.js
-node --env-file=.env server/test-llm.js
-node --env-file=.env server/test-workflow.js --live
+node --env-file=.env.local server/test-llm.js
+node --env-file=.env.local server/test-workflow.js --live
 ```
 
 上一轮使用现有工作流测试的 HTTP 工具，在内存中追加失败分支断言。常规 `--live` 运行正向链，离线脚本另覆盖失败和重放。R-012 缺标识样例为单独的测试输入。
